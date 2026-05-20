@@ -7,23 +7,13 @@
 
 #include "fps.h"
 
-static volatile int g_fd_map_lock;
-
-static void fps_fd_lock(void)
-{
-    (void)g_fd_map_lock;
-}
-
-static void fps_fd_unlock(void)
-{
-    (void)g_fd_map_lock;
-}
+static struct fps_inline_lock g_fd_map_lock;
 
 void fps_fd_clear(void)
 {
-    fps_fd_lock();
+    fps_inline_lock_acquire(&g_fd_map_lock);
     memset(g_fd_map, 0, sizeof(g_fd_map));
-    fps_fd_unlock();
+    fps_inline_lock_release(&g_fd_map_lock);
 }
 
 static unsigned int fps_fd_slot(int tgid, int fd)
@@ -69,10 +59,10 @@ void fps_fd_put(int tgid, int fd, int is_dir, const char *path)
         return;
     }
 
-    fps_fd_lock();
+    fps_inline_lock_acquire(&g_fd_map_lock);
     slot = fps_fd_find_slot_locked(tgid, fd, 1);
     if (slot >= FPS_FD_MAP_SIZE) {
-        fps_fd_unlock();
+        fps_inline_lock_release(&g_fd_map_lock);
         return;
     }
     g_fd_map[slot].tgid = tgid;
@@ -81,7 +71,7 @@ void fps_fd_put(int tgid, int fd, int is_dir, const char *path)
     g_fd_map[slot].spoof_read_pos = 0;
     strncpy(g_fd_map[slot].path, path, FPS_PATH_MAX - 1);
     g_fd_map[slot].path[FPS_PATH_MAX - 1] = '\0';
-    fps_fd_unlock();
+    fps_inline_lock_release(&g_fd_map_lock);
 }
 
 int fps_fd_get_base(int tgid, int fd, char out[FPS_PATH_MAX], int *is_dir)
@@ -93,7 +83,7 @@ int fps_fd_get_base(int tgid, int fd, char out[FPS_PATH_MAX], int *is_dir)
     if (is_dir) {
         *is_dir = 0;
     }
-    fps_fd_lock();
+    fps_inline_lock_acquire(&g_fd_map_lock);
     slot = fps_fd_find_slot_locked(tgid, fd, 0);
     if (slot < FPS_FD_MAP_SIZE && fps_fd_entry_matches(&g_fd_map[slot], tgid, fd)) {
         strncpy(out, g_fd_map[slot].path, FPS_PATH_MAX - 1);
@@ -103,7 +93,7 @@ int fps_fd_get_base(int tgid, int fd, char out[FPS_PATH_MAX], int *is_dir)
         }
         found = 1;
     }
-    fps_fd_unlock();
+    fps_inline_lock_release(&g_fd_map_lock);
     return found;
 }
 
@@ -123,7 +113,7 @@ int fps_fd_get_read_pos(int tgid, int fd, unsigned long *offset)
         *offset = 0;
     }
 
-    fps_fd_lock();
+    fps_inline_lock_acquire(&g_fd_map_lock);
     slot = fps_fd_find_slot_locked(tgid, fd, 0);
     if (slot < FPS_FD_MAP_SIZE && fps_fd_entry_matches(&g_fd_map[slot], tgid, fd)) {
         if (offset) {
@@ -131,7 +121,7 @@ int fps_fd_get_read_pos(int tgid, int fd, unsigned long *offset)
         }
         found = 1;
     }
-    fps_fd_unlock();
+    fps_inline_lock_release(&g_fd_map_lock);
     return found;
 }
 
@@ -143,34 +133,34 @@ void fps_fd_advance_read_pos(int tgid, int fd, unsigned long amount)
         return;
     }
 
-    fps_fd_lock();
+    fps_inline_lock_acquire(&g_fd_map_lock);
     slot = fps_fd_find_slot_locked(tgid, fd, 0);
     if (slot < FPS_FD_MAP_SIZE && fps_fd_entry_matches(&g_fd_map[slot], tgid, fd)) {
         g_fd_map[slot].spoof_read_pos += amount;
     }
-    fps_fd_unlock();
+    fps_inline_lock_release(&g_fd_map_lock);
 }
 
 void fps_fd_set_read_pos(int tgid, int fd, unsigned long offset)
 {
     unsigned int slot;
 
-    fps_fd_lock();
+    fps_inline_lock_acquire(&g_fd_map_lock);
     slot = fps_fd_find_slot_locked(tgid, fd, 0);
     if (slot < FPS_FD_MAP_SIZE && fps_fd_entry_matches(&g_fd_map[slot], tgid, fd)) {
         g_fd_map[slot].spoof_read_pos = offset;
     }
-    fps_fd_unlock();
+    fps_inline_lock_release(&g_fd_map_lock);
 }
 
 void fps_fd_close(int tgid, int fd)
 {
     unsigned int slot;
 
-    fps_fd_lock();
+    fps_inline_lock_acquire(&g_fd_map_lock);
     slot = fps_fd_find_slot_locked(tgid, fd, 0);
     if (slot < FPS_FD_MAP_SIZE && fps_fd_entry_matches(&g_fd_map[slot], tgid, fd)) {
         memset(&g_fd_map[slot], 0, sizeof(g_fd_map[slot]));
     }
-    fps_fd_unlock();
+    fps_inline_lock_release(&g_fd_map_lock);
 }

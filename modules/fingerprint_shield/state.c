@@ -9,30 +9,20 @@
 
 struct fps_state g_fps;
 struct fps_fd_entry g_fd_map[FPS_FD_MAP_SIZE];
-static volatile int g_state_lock;
-
-static void fps_atomic_lock(volatile int *lock_word)
-{
-    (void)lock_word;
-}
-
-static void fps_atomic_unlock(volatile int *lock_word)
-{
-    (void)lock_word;
-}
+static struct fps_inline_lock g_state_lock;
 
 void fps_state_lock(unsigned long *flags)
 {
     if (flags) {
         *flags = 0;
     }
-    fps_atomic_lock(&g_state_lock);
+    fps_inline_lock_acquire(&g_state_lock);
 }
 
 void fps_state_unlock(unsigned long flags)
 {
     (void)flags;
-    fps_atomic_unlock(&g_state_lock);
+    fps_inline_lock_release(&g_state_lock);
 }
 
 void fps_reset_state(void)
@@ -40,6 +30,7 @@ void fps_reset_state(void)
     unsigned long flags;
 
     fps_fd_clear();
+    fps_clear_write_states();
     fps_state_lock(&flags);
     memset(&g_fps, 0, sizeof(g_fps));
 

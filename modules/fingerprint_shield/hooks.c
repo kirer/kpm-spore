@@ -65,6 +65,8 @@ struct fps_hook_desc {
 };
 
 static int g_read_hooked;
+static int g_write_hooked;
+static int g_writev_hooked;
 static int g_pread_hooked;
 static int g_openat_hooked;
 static int g_openat2_hooked;
@@ -75,6 +77,8 @@ static int g_newfstatat_hooked;
 static int g_mmap_hooked;
 static int g_mmap2_hooked;
 static int g_compat_read_hooked;
+static int g_compat_write_hooked;
+static int g_compat_writev_hooked;
 static int g_compat_pread_hooked;
 static int g_compat_openat_hooked;
 static int g_compat_openat2_hooked;
@@ -84,15 +88,52 @@ static int g_compat_llseek_hooked;
 static int g_compat_uname_hooked;
 static int g_compat_fstatat64_hooked;
 static int g_compat_mmap2_hooked;
+static struct fps_inline_lock g_write_state_lock;
+
+struct fps_write_state {
+    int tgid;
+    int drop_count;
+};
+
+static struct fps_write_state g_write_states[8];
+
+void fps_clear_write_states(void)
+{
+    fps_inline_lock_acquire(&g_write_state_lock);
+    memset(g_write_states, 0, sizeof(g_write_states));
+    fps_inline_lock_release(&g_write_state_lock);
+}
 
 static int fps_current_tgid(void)
 {
-    return current ? (int)(((uintptr_t)current >> 4) & 0x7fffffffU) : 0;
+    int tgid;
+
+    if (!current) {
+        return 0;
+    }
+    if (task_struct_offset.tgid_offset > 0) {
+        tgid = *(int *)(((uintptr_t)current) + task_struct_offset.tgid_offset);
+        if (tgid > 0) {
+            return tgid;
+        }
+    }
+    return (int)(((uintptr_t)current >> 4) & 0x7fffffffU);
 }
 
 static int fps_current_pid(void)
 {
-    return current ? (int)(((uintptr_t)current >> 4) & 0x7fffffffU) : 0;
+    int pid;
+
+    if (!current) {
+        return 0;
+    }
+    if (task_struct_offset.pid_offset > 0) {
+        pid = *(int *)(((uintptr_t)current) + task_struct_offset.pid_offset);
+        if (pid > 0) {
+            return pid;
+        }
+    }
+    return (int)(((uintptr_t)current >> 4) & 0x7fffffffU);
 }
 
 static void fps_current_comm(char out[16])
@@ -344,7 +385,6 @@ static void fps_after_newfstatat_common(hook_fargs4_t *args)
     if (!fps_should_watch_uid(meta.uid)) {
         return;
     }
-
     dirfd = (int)syscall_argn(args, 0);
     pathname = (char __user *)syscall_argn(args, 1);
     statbuf = (char __user *)syscall_argn(args, 2);
@@ -406,23 +446,10 @@ static int fps_after_mmap_common(hook_fargs6_t *args)
     len = (unsigned long)syscall_argn(args, 1);
     prot = (long)syscall_argn(args, 2);
     flags = (long)syscall_argn(args, 3);
-    if (g_fps.log_events) {
-        pr_info("[fps] seq=%lu stage=mmap-enter uid=%u pid=%d tgid=%d comm=%s fd=%d len=%lu prot=%ld flags=%ld ret=%p\n",
-                fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm,
-                fd, len, prot, flags, addr);
-    }
     if (fd < 0 || !fps_fd_get(meta.tgid, fd, path)) {
-        if (g_fps.log_events) {
-            pr_info("[fps] seq=%lu stage=mmap-miss uid=%u pid=%d tgid=%d comm=%s fd=%d\n",
-                    fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, fd);
-        }
         return 0;
     }
     if (!fps_mmap_should_scan(path, prot, flags)) {
-        if (g_fps.log_events) {
-            pr_info("[fps] seq=%lu stage=mmap-skip uid=%u pid=%d tgid=%d comm=%s path=%s\n",
-                    fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, path);
-        }
         return 0;
     }
     if (len == 0) {
@@ -451,15 +478,92 @@ static int fps_after_mmap_common(hook_fargs6_t *args)
         if (g_fps.mmap_audit) {
             fps_log_spoof("mmap", "mmap", path, &meta, (unsigned long)sanitized);
         }
-    } else if (g_fps.mmap_audit && g_fps.log_events) {
-        pr_info("[fps] seq=%lu stage=mmap-scan uid=%u pid=%d tgid=%d comm=%s path=%s sanitized=0 len=%lu\n",
-                fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, path, scan_len);
     }
     if (kf_vfree) {
         kf_vfree(buf);
     }
 
     return sanitized;
+}
+
+static struct fps_write_state *fps_find_write_state(int tgid, int create)
+{
+    unsigned int i;
+    struct fps_write_state *free_slot = NULL;
+
+    for (i = 0; i < sizeof(g_write_states) / sizeof(g_write_states[0]); i++) {
+        if (g_write_states[i].tgid == tgid) {
+            return &g_write_states[i];
+        }
+        if (create && !free_slot && g_write_states[i].tgid == 0) {
+            free_slot = &g_write_states[i];
+        }
+    }
+
+    if (create && free_slot) {
+        free_slot->tgid = tgid;
+        free_slot->drop_count = 0;
+        return free_slot;
+    }
+
+    return NULL;
+}
+
+static void fps_set_pending_write_drop(int tgid, int drop_count)
+{
+    struct fps_write_state *state;
+
+    if (tgid <= 0 || drop_count <= 0) {
+        return;
+    }
+    fps_inline_lock_acquire(&g_write_state_lock);
+    state = fps_find_write_state(tgid, 1);
+    if (!state) {
+        fps_inline_lock_release(&g_write_state_lock);
+        return;
+    }
+    state->drop_count = drop_count;
+    fps_inline_lock_release(&g_write_state_lock);
+}
+
+static int fps_consume_pending_write_drop(int tgid)
+{
+    struct fps_write_state *state;
+    int consumed = 0;
+
+    if (tgid <= 0) {
+        return 0;
+    }
+    fps_inline_lock_acquire(&g_write_state_lock);
+    state = fps_find_write_state(tgid, 0);
+    if (!state || state->drop_count <= 0) {
+        fps_inline_lock_release(&g_write_state_lock);
+        return 0;
+    }
+    state->drop_count--;
+    if (state->drop_count == 0) {
+        state->tgid = 0;
+    }
+    consumed = 1;
+    fps_inline_lock_release(&g_write_state_lock);
+    return consumed;
+}
+
+static int fps_match_exact_output(const char *sample, unsigned long len, const char *expected)
+{
+    unsigned long expected_len;
+
+    if (!sample || !expected) {
+        return 0;
+    }
+    expected_len = strlen(expected);
+    if (len == expected_len && memcmp(sample, expected, expected_len) == 0) {
+        return 1;
+    }
+    if (len == expected_len + 1 && memcmp(sample, expected, expected_len) == 0 && sample[expected_len] == '\n') {
+        return 1;
+    }
+    return 0;
 }
 
 static void fps_mmap_after_hook(hook_fargs6_t *args, void *udata)
@@ -740,6 +844,171 @@ static void fps_read_common(const char *op, hook_fargs4_t *args, int fd, char __
     }
 }
 
+static void fps_write_before_hook(hook_fargs3_t *args, void *udata)
+{
+    struct fps_ctx meta;
+    int fd = (int)syscall_argn(args, 0);
+    char __user *user_buf = (char __user *)syscall_argn(args, 1);
+    unsigned long len = (unsigned long)syscall_argn(args, 2);
+    char sample[256];
+    char replacement[256];
+    int repl_len = 0;
+
+    (void)udata;
+    if (fd != 1 || !user_buf || len == 0) {
+        return;
+    }
+
+    fps_fill_hook_ctx(&meta);
+    if (!fps_should_watch_uid(meta.uid)) {
+        return;
+    }
+    if (strcmp(meta.comm, "getprop") != 0) {
+        return;
+    }
+    if (len <= 8 && fps_consume_pending_write_drop(meta.tgid)) {
+        set_syscall_argn(args, 2, 0);
+        if (g_fps.log_events) {
+            pr_info("[fps] seq=%lu stage=write-short-drop uid=%u pid=%d tgid=%d comm=%s fd=%d len=%lu\n",
+                    fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, fd, len);
+        }
+        return;
+    }
+    if (len >= sizeof(sample)) {
+        len = sizeof(sample) - 1;
+    }
+    if (kf_raw_copy_from_user(sample, user_buf, len) != 0) {
+        return;
+    }
+    sample[len] = '\0';
+    if (fps_match_exact_output(sample, len, "22041211AC")) {
+        strcpy(replacement, "MT6895");
+        repl_len = 6;
+    } else if (fps_match_exact_output(sample, len,
+               "Redmi/rubens/rubens:13/TP1A.220624.014/V14.0.22.12.5.DEV:user/release-keys")) {
+        strcpy(replacement, "android/MT6895/mtk_global:12/SP1A.210812.016/eng.user/release-keys");
+        repl_len = (int)strlen(replacement);
+    }
+
+    if (repl_len <= 0) {
+        return;
+    }
+    if ((unsigned long)repl_len + 1 >= sizeof(replacement)) {
+        return;
+    }
+    replacement[repl_len++] = '\n';
+    replacement[repl_len] = '\0';
+    compat_copy_to_user(user_buf, replacement, (unsigned long)repl_len);
+    set_syscall_argn(args, 2, (uint64_t)repl_len);
+    fps_set_pending_write_drop(meta.tgid, 1);
+
+    if (g_fps.log_events) {
+        pr_info("[fps] seq=%lu stage=write-spoof uid=%u pid=%d tgid=%d comm=%s fd=%d size=%d value=%s\n",
+                fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, fd, repl_len, replacement);
+    }
+}
+
+struct fps_iovec {
+    void __user *iov_base;
+    unsigned long iov_len;
+};
+
+static void fps_writev_before_hook(hook_fargs3_t *args, void *udata)
+{
+    struct fps_ctx meta;
+    struct fps_iovec iov[4];
+    struct fps_iovec __user *user_iov = NULL;
+    struct fps_iovec zero_iov;
+    char sample[256];
+    char replacement[256];
+    int fd = (int)syscall_argn(args, 0);
+    unsigned long vlen = (unsigned long)syscall_argn(args, 2);
+    unsigned long user_vlen = vlen;
+    unsigned long i;
+    unsigned long copied = 0;
+    int repl_len = 0;
+
+    (void)udata;
+    if (fd != 1 || vlen == 0) {
+        return;
+    }
+
+    fps_fill_hook_ctx(&meta);
+    if (!fps_should_watch_uid(meta.uid)) {
+        return;
+    }
+    if (strcmp(meta.comm, "getprop") != 0) {
+        return;
+    }
+    if (vlen > 4) {
+        vlen = 4;
+    }
+    if (fps_consume_pending_write_drop(meta.tgid)) {
+        user_iov = (struct fps_iovec __user *)syscall_argn(args, 1);
+        if (!user_iov) {
+            return;
+        }
+        memset(&zero_iov, 0, sizeof(zero_iov));
+        for (i = 0; i < user_vlen; i++) {
+            compat_copy_to_user(user_iov + i, &zero_iov, sizeof(zero_iov));
+        }
+        if (g_fps.log_events) {
+            pr_info("[fps] seq=%lu stage=writev-drop uid=%u pid=%d tgid=%d comm=%s fd=%d vlen=%lu\n",
+                    fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, fd, user_vlen);
+        }
+        return;
+    }
+    user_iov = (struct fps_iovec __user *)syscall_argn(args, 1);
+    if (!user_iov || kf_raw_copy_from_user(iov, user_iov, sizeof(struct fps_iovec) * vlen) != 0) {
+        return;
+    }
+
+    memset(sample, 0, sizeof(sample));
+    for (i = 0; i < vlen && copied + 1 < sizeof(sample); i++) {
+        unsigned long chunk = iov[i].iov_len;
+
+        if (!iov[i].iov_base || chunk == 0) {
+            continue;
+        }
+        if (chunk > sizeof(sample) - 1 - copied) {
+            chunk = sizeof(sample) - 1 - copied;
+        }
+        if (kf_raw_copy_from_user(sample + copied, iov[i].iov_base, chunk) != 0) {
+            break;
+        }
+        copied += chunk;
+    }
+    sample[copied] = '\0';
+
+    if (fps_match_exact_output(sample, copied, "22041211AC")) {
+        strcpy(replacement, "MT6895");
+        repl_len = 6;
+    } else if (fps_match_exact_output(sample, copied,
+               "Redmi/rubens/rubens:13/TP1A.220624.014/V14.0.22.12.5.DEV:user/release-keys")) {
+        strcpy(replacement, "android/MT6895/mtk_global:12/SP1A.210812.016/eng.user/release-keys");
+        repl_len = (int)strlen(replacement);
+    }
+
+    if (repl_len <= 0 || !iov[0].iov_base) {
+        return;
+    }
+    replacement[repl_len++] = '\n';
+    replacement[repl_len] = '\0';
+    compat_copy_to_user(iov[0].iov_base, replacement, (unsigned long)repl_len);
+    iov[0].iov_len = (unsigned long)repl_len;
+    compat_copy_to_user(user_iov, &iov[0], sizeof(iov[0]));
+    for (i = 1; i < vlen; i++) {
+        iov[i].iov_len = 0;
+        compat_copy_to_user(user_iov + i, &iov[i], sizeof(iov[i]));
+    }
+    fps_set_pending_write_drop(meta.tgid, 1);
+
+    if (g_fps.log_events) {
+        pr_info("[fps] seq=%lu stage=writev-spoof uid=%u pid=%d tgid=%d comm=%s fd=%d size=%d value=%s\n",
+                fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, fd, repl_len, replacement);
+    }
+}
+
 static void fps_read_after_hook(hook_fargs3_t *args, void *udata)
 {
     int fd = (int)syscall_argn(args, 0);
@@ -794,6 +1063,8 @@ static void fps_uname_after_hook(hook_fargs1_t *args, void *udata)
 
 static struct fps_hook_desc g_hooks[] = {
     { &g_read_hooked, __NR_read, 3, 0, NULL, (void *)fps_read_after_hook, "read" },
+    { &g_write_hooked, __NR_write, 3, 0, (void *)fps_write_before_hook, NULL, "write" },
+    { &g_writev_hooked, __NR_writev, 3, 0, (void *)fps_writev_before_hook, NULL, "writev" },
     { &g_pread_hooked, __NR_pread64, 4, 0, NULL, (void *)fps_pread_after_hook, "pread64" },
     { &g_openat_hooked, __NR_openat, 4, 0, NULL, (void *)fps_open_after_hook, "openat" },
     { &g_openat2_hooked, __NR_openat2, 4, 0, NULL, (void *)fps_openat2_after_hook, "openat2" },
@@ -804,6 +1075,8 @@ static struct fps_hook_desc g_hooks[] = {
     { &g_mmap_hooked, __NR_mmap, 6, 0, NULL, (void *)fps_mmap_after_hook, "mmap" },
     { &g_mmap2_hooked, FPS_NR_mmap2, 6, 0, NULL, (void *)fps_mmap_after_hook, "mmap2" },
     { &g_compat_read_hooked, FPS_COMPAT_NR_read, 3, 1, NULL, (void *)fps_read_after_hook, "compat_read" },
+    { &g_compat_write_hooked, FPS_COMPAT_NR_write, 3, 1, (void *)fps_write_before_hook, NULL, "compat_write" },
+    { &g_compat_writev_hooked, FPS_COMPAT_NR_writev, 3, 1, (void *)fps_writev_before_hook, NULL, "compat_writev" },
     { &g_compat_pread_hooked, FPS_COMPAT_NR_pread64, 4, 1, NULL, (void *)fps_pread_after_hook, "compat_pread64" },
     { &g_compat_openat_hooked, FPS_COMPAT_NR_openat, 4, 1, NULL, (void *)fps_open_after_hook, "compat_openat" },
     { &g_compat_openat2_hooked, FPS_COMPAT_NR_openat2, 4, 1, NULL, (void *)fps_openat2_after_hook, "compat_openat2" },
@@ -868,5 +1141,6 @@ void fps_uninstall_hooks(void)
     }
 
     fps_fd_clear();
+    fps_clear_write_states();
     pr_info("[fps] exit\n");
 }

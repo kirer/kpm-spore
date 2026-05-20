@@ -27,6 +27,8 @@
 #define FPS_MMAP_SCAN_MAX 0x20000
 
 #define __NR_read        63
+#define __NR_write       64
+#define __NR_writev      66
 #define __NR_pread64     67
 #define __NR_openat      56
 #define __NR_openat2     437
@@ -38,7 +40,9 @@
 #define FPS_NR_mmap2     192
 
 #define FPS_COMPAT_NR_read       3
+#define FPS_COMPAT_NR_write      4
 #define FPS_COMPAT_NR_close      6
+#define FPS_COMPAT_NR_writev     146
 #define FPS_COMPAT_NR_lseek      19
 #define FPS_COMPAT_NR_uname      122
 #define FPS_COMPAT_NR__llseek    140
@@ -121,6 +125,10 @@ struct fps_ctx {
     char comm[16];
 };
 
+struct fps_inline_lock {
+    volatile unsigned int word;
+};
+
 enum fps_prop_key_type {
     FPS_PROP_NONE = 0,
     FPS_PROP_FINGERPRINT = 1,
@@ -179,6 +187,51 @@ int fps_scan_property_buffer(const char *path, char *buf, unsigned long scan_len
 long fps_control0(const char *args, char *__user out_msg, int outlen);
 int fps_install_hooks(void);
 void fps_uninstall_hooks(void);
+void fps_clear_write_states(void);
+
+#ifdef FPS_HOST_TEST
+static inline void fps_inline_lock_acquire(struct fps_inline_lock *lock)
+{
+    while (__sync_lock_test_and_set(&lock->word, 1U)) {
+    }
+}
+
+static inline void fps_inline_lock_release(struct fps_inline_lock *lock)
+{
+    __sync_lock_release(&lock->word);
+}
+#else
+static inline void fps_inline_lock_acquire(struct fps_inline_lock *lock)
+{
+    unsigned int tmp;
+    unsigned int got;
+
+    do {
+        do {
+            __asm__ volatile(
+                "ldaxr %w0, [%1]\n"
+                : "=&r"(tmp)
+                : "r"(&lock->word)
+                : "memory");
+        } while (tmp != 0U);
+
+        __asm__ volatile(
+            "stxr %w0, %w2, [%1]\n"
+            : "=&r"(got)
+            : "r"(&lock->word), "r"(1U)
+            : "memory");
+    } while (got != 0U);
+}
+
+static inline void fps_inline_lock_release(struct fps_inline_lock *lock)
+{
+    __asm__ volatile(
+        "stlr %w1, [%0]\n"
+        :
+        : "r"(&lock->word), "r"(0U)
+        : "memory");
+}
+#endif
 
 #ifndef FPS_HOST_TEST
 int fps_snprintf(char *buf, size_t size, const char *fmt, ...);

@@ -22,8 +22,12 @@ int fps_is_stat_spoof_path(const char *path)
     if (strcmp(path, "/dev/__properties__/u:object_r:build_prop:s0") == 0) return 1;
     if (strcmp(path, "/dev/__properties__/u:object_r:build_attestation_prop:s0") == 0) return 1;
     if (strcmp(path, "/dev/__properties__/u:object_r:build_bootimage_prop:s0") == 0) return 1;
+    if (strcmp(path, "/dev/__properties__/u:object_r:build_vendor_prop:s0") == 0) return 1;
     if (strcmp(path, "/dev/__properties__/u:object_r:build_odm_prop:s0") == 0) return 1;
     if (strcmp(path, "/dev/__properties__/u:object_r:fingerprint_prop:s0") == 0) return 1;
+    if (strcmp(path, "/dev/__properties__/u:object_r:exported_default_prop:s0") == 0) return 1;
+    if (strcmp(path, "/dev/__properties__/u:object_r:exported_system_prop:s0") == 0) return 1;
+    if (strcmp(path, "/dev/__properties__/u:object_r:radio_prop:s0") == 0) return 1;
     if (strcmp(path, "/dev/__properties__/u:object_r:serialno_prop:s0") == 0) return 1;
     if (strcmp(path, "/dev/__properties__/u:object_r:sno_prop:s0") == 0) return 1;
     if (strcmp(path, "/dev/__properties__/u:object_r:vendor_sno_prop:s0") == 0) return 1;
@@ -199,7 +203,9 @@ static int fps_allowed_property_token(const char *path, enum fps_prop_key_type k
         return key == FPS_PROP_SERIAL;
     }
     if (strstr(path, "build_prop") || strstr(path, "build_bootimage_prop") ||
-        strstr(path, "build_odm_prop") || strstr(path, "build_attestation_prop") ||
+        strstr(path, "build_vendor_prop") || strstr(path, "build_odm_prop") ||
+        strstr(path, "build_attestation_prop") || strstr(path, "exported_default_prop") ||
+        strstr(path, "exported_system_prop") || strstr(path, "radio_prop") ||
         strstr(path, "fingerprint_prop")) {
         return key == FPS_PROP_FINGERPRINT || key == FPS_PROP_MODEL || key == FPS_PROP_DEVICE ||
                key == FPS_PROP_PRODUCT || key == FPS_PROP_PLATFORM || key == FPS_PROP_MANUFACTURER ||
@@ -316,6 +322,82 @@ static int fps_property_key_value_near(unsigned long a_start, unsigned long a_le
     return 1;
 }
 
+static int fps_replace_known_property_values(const char *path, char *buf, unsigned long scan_len,
+                                             int (*build_value)(enum fps_prop_key_type key, char *out, unsigned long out_len))
+{
+    static const struct {
+        const char *needle;
+        enum fps_prop_key_type key;
+    } fallback_values[] = {
+        { "22041211AC", FPS_PROP_MODEL },
+        { "Redmi/rubens/rubens:13/TP1A.220624.014/V14.0.22.12.5.DEV:user/release-keys", FPS_PROP_FINGERPRINT },
+        { "VRedmi/miproduct_rubens_cn/missi:13/TP1A.220624.014/V14.0.22.12.5.DEV:user/release-keys", FPS_PROP_FINGERPRINT },
+        { "RXiaomi/missi_phone_cn/missi:13/TP1A.220624.014/V14.0.22.12.5.DEV:user/release-keys", FPS_PROP_FINGERPRINT },
+    };
+    unsigned int i;
+    int replaced = 0;
+
+    if (!path || !buf || !build_value) {
+        return 0;
+    }
+    if (!strstr(path, "build_prop") &&
+        !strstr(path, "build_vendor_prop") &&
+        !strstr(path, "build_odm_prop") &&
+        !strstr(path, "exported_default_prop") &&
+        !strstr(path, "exported_system_prop") &&
+        !strstr(path, "fingerprint_prop") &&
+        !strstr(path, "radio_prop")) {
+        return 0;
+    }
+
+    for (i = 0; i < sizeof(fallback_values) / sizeof(fallback_values[0]); i++) {
+        const char *needle = fallback_values[i].needle;
+        unsigned long needle_len = strlen(needle);
+        unsigned long pos;
+        char replacement[128];
+        int repl_len;
+
+        repl_len = build_value(fallback_values[i].key, replacement, sizeof(replacement));
+        if (repl_len <= 0 || needle_len == 0 || scan_len < needle_len) {
+            continue;
+        }
+
+        for (pos = 0; pos + needle_len <= scan_len; pos++) {
+            if (memcmp(buf + pos, needle, needle_len) != 0) {
+                continue;
+            }
+            fps_replace_in_place(buf + pos, needle_len, replacement);
+            replaced++;
+            pos += needle_len - 1;
+        }
+    }
+
+    return replaced;
+}
+
+static enum fps_prop_key_type fps_guess_property_value_key(const char *path, const char *token,
+                                                           unsigned long token_len)
+{
+    if (!path || !token || token_len == 0) {
+        return FPS_PROP_NONE;
+    }
+
+    if (!fps_allowed_property_token(path, FPS_PROP_FINGERPRINT) &&
+        !fps_allowed_property_token(path, FPS_PROP_MODEL)) {
+        return FPS_PROP_NONE;
+    }
+
+    if (strstr(token, "/") && strstr(token, ":") && strstr(token, "release-keys") &&
+        fps_allowed_property_token(path, FPS_PROP_FINGERPRINT)) {
+        return FPS_PROP_FINGERPRINT;
+    }
+    if ((strcmp(token, "22041211AC") == 0 || strcmp(token, "miproduct") == 0) &&
+        fps_allowed_property_token(path, FPS_PROP_MODEL)) {
+        return FPS_PROP_MODEL;
+    }
+    return FPS_PROP_NONE;
+}
+
 int fps_scan_property_buffer(const char *path, char *buf, unsigned long scan_len,
                              int (*build_value)(enum fps_prop_key_type key, char *out, unsigned long out_len))
 {
@@ -355,6 +437,22 @@ int fps_scan_property_buffer(const char *path, char *buf, unsigned long scan_len
 
         saved = buf[token_start + token_len];
         buf[token_start + token_len] = '\0';
+
+        key = fps_guess_property_value_key(path, &buf[token_start], token_len);
+        if (key != FPS_PROP_NONE) {
+            char replacement[128];
+            int repl_len = build_value(key, replacement, sizeof(replacement));
+
+            if (repl_len > 0) {
+                fps_replace_in_place(&buf[token_start], token_len, replacement);
+                sanitized++;
+                buf[token_start + token_len] = saved;
+                recent_start[recent_count % FPS_RECENT_TOKENS] = token_start;
+                recent_len[recent_count % FPS_RECENT_TOKENS] = token_len;
+                recent_count++;
+                continue;
+            }
+        }
 
         if (!pending_key) {
             key = fps_classify_property_key(&buf[token_start]);
@@ -437,5 +535,6 @@ int fps_scan_property_buffer(const char *path, char *buf, unsigned long scan_len
         recent_count++;
     }
 
+    sanitized += (unsigned long)fps_replace_known_property_values(path, buf, scan_len, build_value);
     return (int)sanitized;
 }
