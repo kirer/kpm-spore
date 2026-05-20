@@ -1,397 +1,574 @@
-# fingerprint_shield — 内核级 Android 设备指纹伪装模块
+# fingerprint_shield
 
-## 概述
+`fingerprint_shield` 是一个 Android ARM64 KPM 模块，用于对指定 UID 进程返回伪造的设备指纹与系统环境信息。
 
-`fingerprint_shield` 是一个 **Android ARM64 KPM (Kernel Patch Module)** 模块。它在系统调用层挂载 hook，对配置的目标 UID 进程在读取系统信息时，**在 syscall 返回用户态之前原地篡改读取缓冲区**，使目标 APP 看到的设备指纹全部是伪造的数据。
+它工作在 syscall hook 层，不直接改内核真实状态，而是在系统调用返回用户态前改写用户可见结果。
 
-模块定义在 `module.c:4-8`：
+## 功能
 
-```c
-KPM_NAME("kpm-fingerprint-shield");
-KPM_VERSION("0.1.0");
-KPM_LICENSE("GPL v2");
-KPM_AUTHOR("kpm-spore");
-KPM_DESCRIPTION("[UNVERIFIED] Fingerprint spoofing module for target UID");
-```
+模块当前覆盖两大类路径：
 
----
-
-## 架构总览（7 层）
-
-```
-┌───────────────────────────────────────────────┐
-│  控制接口层  fps_control0()  [control.c]       │ ← 运行时配置
-├───────────────────────────────────────────────┤
-│  生效闸门层  fps_should_watch_uid() [state.c]  │ ← 仅目标 UID 生效
-├───────────────────────────────────────────────┤
-│  syscall hook 层  fps_install_hooks() [hooks.c]│ ← 挂载/卸载 20 个 hook
-├───────────────────────────────────────────────┤
-│  fd-path 追踪层 [fd_map.c]                    │ ← openat→close 生命周期
-├───────────────────────────────────────────────┤
-│  直接返回值改写层  fps_read_common() [hooks.c] │ ← read/pread/stat/uname
-├───────────────────────────────────────────────┤
-│  mmap property 替换层 [hooks.c + targets.c]    │ ← 扫描 mmap 区原地替换
-├───────────────────────────────────────────────┤
-│  身份生成层 [identity.c + render.c]           │ ← profile/slot/IMEI/serial
-└───────────────────────────────────────────────┘
-```
-
----
-
-## 文件结构
-
-| 文件 | 职责 | 核心函数 |
-|---|---|---|
-| `module.c` | KPM 模块入口/出口 | `fingerprint_shield_init()`, `fingerprint_shield_exit()` |
-| `fps.h` | 所有数据结构和函数声明 | 结构体: `fps_state`, `fps_identity_slot`, `fps_fd_entry`, `fps_utsname`, `fps_ctx` |
-| `hooks.c` | syscall hook 表 + 所有 hook 回调 | `fps_install_hooks()`, `fps_uninstall_hooks()`, `fps_read_common()`, `fps_after_mmap_common()` |
-| `fd_map.c` | fd→路径哈希表 | `fps_fd_put()`, `fps_fd_get()`, `fps_fd_close()` |
-| `render.c` | 所有伪装内容的构造 | `fps_build_for_path()`, `fps_build_uname()`, `fps_build_property_value()` |
-| `identity.c` | 身份池、session 管理、动态 IMEI/serial | `fps_current_slot()`, `fps_refresh_dynamic_values()`, `fps_session_hash()` |
-| `targets.c` | 目标路径匹配、property key 分类、mmap 替换算法 | `fps_is_target_path()`, `fps_classify_property_key()`, `fps_scan_property_buffer()` |
-| `state.c` | 全局状态管理、UID 闸门 | `fps_reset_state()`, `fps_should_watch_uid()` |
-| `config.c` | 参数解析 | `fps_parse_profile()`, `fps_parse_uid_arg()`, `fps_parse_bool_arg()` |
-| `control.c` | `kpm_ctl0` 运行时控制接口 | `fps_control0()` |
-| `format.c` | 自定义 snprintf (不依赖 libc) | `fps_snprintf()` |
-| `module.lds` | 链接脚本，定义 KPM 段布局 | 将 `.kpm.info` / `.kpm.init` 等合并到 `.kpm` 段 |
-| `components.cmake` | CMake 构建依赖 | 引入 `shared/trace/symbols.c` + 头文件路径 |
-
-### 测试
-
-| 文件 | 说明 |
+| 类别 | 覆盖内容 |
 |---|---|
-| `test/host_tests.c` | 宿主测试：profile 解析、目标路径匹配、property mmap 扫描替换 |
-| `test/run_host_tests.sh` | 编译运行宿主测试的脚本 |
+| 直接读取路径 | `/proc/cpuinfo`, `/proc/meminfo`, `/proc/version`, `/proc/sys/kernel/random/boot_id`, `/proc/device-tree/chosen/atag,devinfo`, `/proc/self/attr/prev`, `/proc/thread-self/attr/current`, CPU topology / cpufreq / thermal / refresh-rate 相关 sysfs, `build.prop` 文本路径, 部分 property 文件直接 `read` 路径 |
+| Android property 路径 | `/dev/__properties__/u:object_r:*:s0` 这类 property 文件的 `read`, `mmap` 后的 property 区内容替换, `getprop` 输出兜底修正 |
 
----
+## 生效条件
 
-## 核心机制详解
+模块不会默认影响所有进程，必须同时满足：
 
-### 1. 闸门设计（只影响一个 UID）
+- `enable=1`
+- `focus_uid_set=1`
+- 当前进程 UID 等于 `focus_uid`
 
-定义在 `state.c:60-79` —— 所有 hook 回调进入实际改写前都要调用此函数：
+也就是说，只有你明确设置了目标 UID 后，模块才真正开始工作。
 
-```c
-int fps_should_watch_uid(uid_t uid)
-{
-    if (!enable)  return 0;       // 模块关闭
-    if (!focus_uid_set) return 0; // 未配置目标
-    return uid == focus_uid;      // 精确匹配
-}
-```
+## Profile
 
-模块加载后默认 `enable=1` 但 `focus_uid_set=0`，所以**默认不影响任何进程**。只有通过 `ctl0` 设置了 `uid=<十进制UID>` 后模块才实际工作。
+支持以下 profile：
 
-### 2. Syscall Hook 表
+- `android`
+- `apple`
+- `hybrid`
+- `stealth`
+- `stealth_apple`
+- `stealth_qcom`
 
-定义在 `hooks.c:271-290`，共 **20 个 hook 条目**（10 个 64-bit + 10 个 compat 32-bit）：
+这些 profile 会影响：
 
-| 系统调用 | AArch64 NR | 类型 | 时机 | 作用 |
+- cpuinfo
+- meminfo
+- proc/version
+- uname
+- boot_id
+- build.prop / property 输出
+- CPU 频率与 thermal 数据
+- session 下的动态 IMEI / serial
+
+## 内置身份信息
+
+模块内部带了两组身份池：
+
+- Apple-like slot 池
+- Qualcomm-like slot 池
+
+这些信息定义在 [identity.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/identity.c)。
+
+### Apple-like slot 池
+
+| Slot | model | brand | manufacturer | device | product | platform | hardware | fingerprint |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `Phone16,2` | `apple` | `Apple` | `T8150` | `applelite_global` | `t8150` | `T8150` | `apple/T8150/applelite:13/TP1A.240109.001/240109:user/release-keys` |
+| 2 | `Phone16,1` | `apple` | `Apple` | `T8140` | `applelite_cn` | `t8140` | `T8140` | `apple/T8140/applelite:13/TP1A.240109.001/240109:user/release-keys` |
+| 3 | `Phone17,3` | `apple` | `Apple` | `T8250` | `applelite_pro` | `t8250` | `T8250` | `apple/T8250/applelite:14/UP1A.250101.001/250101:user/release-keys` |
+
+附带字段还包括：
+
+- `family`
+- `board_id`
+- `kernel_release`
+- `kernel_version`
+- `proc_version`
+- `bogomips`
+
+### Qualcomm-like slot 池
+
+| Slot | model | brand | manufacturer | device | product | platform | hardware | fingerprint |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `SM8750-01` | `qcom` | `Qualcomm` | `kalama_pro` | `qcom_global` | `kalama` | `SM8750` | `qcom/kalama/qcom_global:14/UP1A.250101.001/250101:user/release-keys` |
+| 2 | `SM8650-02` | `qcom` | `Qualcomm` | `pineapple_plus` | `qcom_cn` | `pineapple` | `SM8650` | `qcom/pineapple/qcom_cn:14/UP1A.250101.001/250101:user/release-keys` |
+| 3 | `SM8550-03` | `qcom` | `Qualcomm` | `lanai_ultra` | `qcom_ultra` | `lanai` | `SM8550` | `qcom/lanai/qcom_ultra:13/TP1A.240501.001/240501:user/release-keys` |
+
+同样附带：
+
+- `family`
+- `board_id`
+- `kernel_release`
+- `kernel_version`
+- `proc_version`
+- `bogomips`
+
+### 动态身份信息
+
+除了上面的固定 slot 信息，模块还会按 session 动态生成：
+
+- IMEI
+- serial
+
+这两个值在同一 session 内保持一致，跨 session 会变化。
+
+## 会伪装哪些信息
+
+模块会伪装的内容可以按下面几组理解：
+
+| 类别 | 典型路径 / 键 | 会改变的内容 |
+|---|---|---|
+| CPU / SoC / kernel | `/proc/cpuinfo`, `/proc/version`, `uname -a`, `/proc/device-tree/chosen/atag,devinfo`, `online/present/possible`, `cpufreq/*` | CPU revision, BogoMIPS, Hardware / SoC, kernel release/version, CPU cluster 频率 |
+| 内存 | `/proc/meminfo` | `MemTotal`, `MemFree`, `MemAvailable`, `Buffers`, `Cached` |
+| 启动与系统身份 | `/proc/sys/kernel/random/boot_id`, `ro.build.fingerprint`, `ro.product.model`, `ro.product.device`, `ro.product.name`, `ro.product.manufacturer`, `ro.board.platform`, `ro.bootloader`, `ro.boot.bootreason`, `ro.serialno`, `ro.boot.serialno`, `ro.ril.oem.imei` | boot_id, fingerprint, model/device/product/platform/manufacturer, bootloader, boot reason, serial, IMEI |
+| 刷新率 / 热 | thermal zone, fb0 mode / modes, drm mode, `fps`, `dfps`, `refresh_rate` | thermal 值、分辨率、刷新率 |
+| SELinux | `/proc/self/attr/prev`, `/proc/thread-self/attr/current`, `/sys/fs/selinux/context` | 进程可见的 SELinux 上下文 |
+| Property 文件 / mmap | `/dev/__properties__/u:object_r:*:s0`, `getprop` | property 文本值、mmap 区内容、`getprop` 最终输出 |
+
+### Property 文件清单
+
+模块当前会处理这些 property sefile：
+
+| 类别 | sefile |
+|---|---|
+| build / fingerprint | `build_prop`, `build_bootimage_prop`, `build_vendor_prop`, `build_odm_prop`, `build_attestation_prop`, `fingerprint_prop` |
+| serial | `serialno_prop`, `sno_prop`, `vendor_sno_prop`, `miui_sno_prop` |
+| device id / imei | `deviceid_prop`, `vendor_deviceid_prop`, `miui_deviceid_prop` |
+| SoC / platform | `soc_prop`, `cpu_variant_prop`, `vendor_mtk_soc_prop`, `vendor_qcom_soc_prop`, `vendor_soc_prop` |
+| boot | `bootloader_prop`, `bootloader_boot_reason_prop`, `last_boot_reason_prop` |
+| exported / radio | `exported_default_prop`, `exported_system_prop`, `radio_prop` |
+
+## Profile 行为概览
+
+下面是当前实现层面的简化对照：
+
+| profile | 身份风格 | uname | boot_id | property / build_prop |
 |---|---|---|---|---|
-| `read` | 63 | after | 劫持 read 返回内容 |
-| `pread64` | 67 | after | 同上，指定偏移 |
-| `openat` | 56 | after | 记录 fd→路径 |
-| `openat2` | 437 | after | 同上 |
-| `close` | 57 | before | 清理 fd 映射 |
-| `lseek` | 62 | after | 同步伪造内容的 read 偏移 |
-| `_llseek` | (compat) 140 | after | 同上，32-bit |
-| `uname` | 160 | after | 改写系统信息 |
-| `newfstatat` | 79 | after | 改写 property sefile 的 size |
-| `fstatat64` | (compat) 327 | after | 同上，32-bit |
-| `mmap` | 222 | after | 扫描并替换 property mmap 区 |
-| `mmap2` | (compat) 192 | after | 同上，32-bit |
+| `android` | Android / MTK 风格 | 伪装 | 固定 spoof UUID | Android / MTK 风格 |
+| `apple` | Apple-like | 伪装成 Darwin 风格 | 固定 Apple-like 值 | Apple-like |
+| `hybrid` | 混合风格 | 伪装 | 固定 hybrid UUID | hybrid |
+| `stealth` | 轻扰动 Android | 默认不改 | `bootid_lite=1` 时扰动 | 轻扰动 |
+| `stealth_apple` | Apple-like slot 轮换 | `uname_lite=1` 时改 | `bootid_lite=1` 时扰动 | Apple-like slot |
+| `stealth_qcom` | Qualcomm-like slot 轮换 | `uname_lite=1` 时改 | `bootid_lite=1` 时扰动 | Qualcomm-like slot |
 
-卸载逻辑 (`hooks.c:306-318`)：遍历所有 hook，对已安装的逐一调用 `fp_unwrap_syscalln()` 解除。
+## 控制接口
 
-### 3. fd→路径映射（fd_map.c）
+模块通过 `ctl0` 运行时配置。
 
-因为 `read` / `pread64` / `mmap` 只接收 **fd** 而不接收路径，模块必须在 openat 时记录映射关系。
+常用参数：
 
-**数据结构**: 1024 槽的 `struct fps_fd_entry g_fd_map[1024]` (fps.h:47-52)
+- `uid=<十进制UID>`: 设置目标 UID
+- `uid=off`: 取消目标 UID
+- `enable=0|1`: 关闭/开启模块
+- `log=0|1`: 关闭/开启事件日志
+- `mmap_audit=0|1`: 关闭/开启 mmap 审计日志
+- `profile=android|apple|hybrid|stealth|stealth_apple|stealth_qcom`
+- `uname_lite=0|1`
+- `bootid_lite=0|1`
+- `clear`: 重置状态
 
-```c
-struct fps_fd_entry {
-    int tgid;                    // 线程组 ID
-    int fd;                      // 文件描述符
-    int is_dir;                  // 是否为目录
-    unsigned long spoof_read_pos; // 伪造内容的当前读取偏移
-    char path[FPS_PATH_MAX];     // 真实路径 (256 字节)
-};
+快捷 profile 写法也支持：
+
+- `android`
+- `apple`
+- `hybrid`
+- `stealth`
+- `stealth_apple`
+- `stealth_qcom`
+- `applelite`
+- `qcomlite`
+
+### 示例
+
+只让包 `com.github.kirer.app_fingerprint` 生效，已知 UID 为 `10262`：
+
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=10262,profile=android,enable=1,log=1,mmap_audit=1
 ```
 
-**槽位计算** (`fd_map.c:30-33`)：
-```c
-static unsigned int fps_fd_slot(int tgid, int fd) {
-    return (((unsigned short)(-14681 * tgid)) ^
-            ((unsigned short)(31153 * fd))) & 0x3FF;
-}
+切换到 `stealth_qcom`：
+
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=10262,profile=stealth_qcom,enable=1,log=1
 ```
 
-**两段查找** (`fd_map.c:40-56`)：先直查 hash 槽，失败再全表线性扫描（防碰撞）。
+关闭模块：
 
-**read 偏移追踪**：`spoof_read_pos` 记录伪造内容的读取进度。每个 `read` 后 `fps_fd_advance_read_pos()` 累加，`lseek` 时 `fps_fd_set_read_pos()` 同步，保证多次 read 能分段读到完整伪造内容。
-
-### 4. read / pread64 劫持流程
-
-核心在 `hooks.c:187-260` `fps_read_common()` 中：
-
-```
-① 检查返回值 > 0, fd ≥ 0, buf 非空
-② fps_fill_hook_ctx() 采集 uid/pid/tgid/comm
-③ fps_should_watch_uid() 闸门
-④ fps_fd_get() 查到路径
-⑤ fps_is_target_path() 匹配目标路径
-⑥ fps_fd_get_read_pos() 获取伪造偏移
-⑦ 采样原始内容 (用于 boot_id lite 缓存等)
-⑧ fps_build_for_path() 构造伪造内容
-⑨ fps_resolve_text_len() + fps_slice_text() 按偏移裁剪
-⑩ compat_copy_to_user() 写回用户空间
-⑪ 修改 args->ret 为伪造长度
-⑫ 可选日志输出
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield enable=0
 ```
 
-### 5. mmap property 替换流程
+取消目标：
 
-核心在 `hooks.c:82-136` `fps_after_mmap_common()`：
-
-```
-① mmap 返回值 > 0
-② UID 闸门 → fd_get 查路径
-③ fps_mmap_should_scan() → fps_is_mmap_spoof_path()
-④ 内核态 vmalloc 缓冲区
-⑤ kf_raw_copy_from_user 拷贝映射区到内核
-⑥ fps_scan_property_buffer() 扫描替换
-⑦ compat_copy_to_user 写回映射区
-⑧ 释放缓冲区
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield uid=off
 ```
 
-**扫描替换算法** (`targets.c:180-282`)：
+## 推荐配置模板
 
-```
-遍历每个 printable token:
-  ① fps_classify_property_key() 识别 key 类型
-     (匹配 fingerprint / imei / serial / model / device 等)
-  ② fps_allowed_property_token() 检查该 key 是否允许出现在该 property 文件中
-     (不同 property 文件放行不同 key 类型)
-  ③ 在 ±96 字节窗口内找匹配的 value token
-  ④ fps_property_value_matches() 确认 value 格式合法
-  ⑤ fps_build_property_value() 生成替换值
-  ⑥ fps_replace_in_place() 原地覆盖（不改变长度，只覆盖前 N 字节）
+下面给几个可直接复用的配置模板。
+
+### 1. Android 风格伪装
+
+适合先验证基础链路是否工作。
+
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=android,enable=1,log=1,mmap_audit=1
 ```
 
-### 6. 身份池与 Session 轮换
+特点：
 
-定义在 `identity.c`：
+- CPU / meminfo / boot_id / uname / getprop 都会走 Android / MTK 风格
+- 最适合调试和联调
 
-- **Apple 身份池** — 3 个 slot (`Phone16,2` / `Phone16,1` / `Phone17,3`)
-- **Qcom 身份池** — 3 个 slot (`SM8750-01` / `SM8650-02` / `SM8550-03`)
+### 2. Apple-like 风格伪装
 
-每个 slot 携带完整参数：
-```c
-struct fps_identity_slot {
-    model, brand, manufacturer, device, product,
-    platform, hardware, fingerprint, family, board_id,
-    kernel_release, kernel_version, proc_version, bogomips
-};
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=apple,enable=1,log=1,mmap_audit=1
 ```
 
-**Session 切换** (`identity.c:114-131`)：每次目标 UID 的新 tgid（进程）触发 `fps_refresh_identity_session()`，递增 session 计数器 → 按 `session % pool_size` 取 slot → 如果命中上一个 slot 则偏移 1 避免连续重复。
+特点：
 
-### 7. 动态 IMEI / Serial 生成
+- `uname`
+- `build fingerprint`
+- model / product / manufacturer
 
-`identity.c:176-212`：
+都会转成 Apple-like 风格。
 
-**IMEI** (15 位)：
-- 固定头 `35`
-- 第 3-14 位：hash 种子依次模 10 生成
-- 第 15 位：**Luhn 校验位**（偶位 double，超 9 减 9，求和后 `(10 - sum%10) % 10`）
+### 3. Stealth Apple-like
 
-**Serial** (12 位)：
-- 字符集 `0-9A-Z`
-- hash 种子依次模字符集长度
-
-同一 session 内缓存一致，跨 session 重新生成。
-
----
-
-## 6 种 Profile 行为对照
-
-来自 `fps.h:37-42` 定义的枚举，各函数内的 switch/if 分支（`render.c` 各 `fps_build_*` 函数）：
-
-| 功能 | android(0) | apple(1) | hybrid(2) | stealth(3) | stealth_apple(4) | stealth_qcom(5) |
-|---|---|---|---|---|---|---|
-| **数据来源** | 硬编码 | 硬编码 | 硬编码 | hash 扰动 | slot 轮换 | slot 轮换 |
-| **cpuinfo** | rev 14, 52.00, MT6895 | Apple virtual CPU | rev 13, 46.00 | rev 4-6, hash 扰 MTK | slot bogomips+hardware | slot bogomips+hardware |
-| **meminfo** | 8 GB | 6 GB | 7 GB | 8 GB + hash 微扰 | ~12 GB + 扰 | ~12 GB + 扰 |
-| **/proc/version** | Android 12 GKI | Darwin 字符串 | Android 13 GKI | **不改** | slot proc_version | slot proc_version |
-| **uname** | Android 12 | Darwin 23.6 | Android 13 | **不改** | slot (仅 lite) | slot (仅 lite) |
-| **boot_id** | 固定 UUID | APPLEFAKE2026 | 固定 UUID | lite 时扰动 | lite 时扰动 | lite 时扰动 |
-| **CPU 拓扑** | 0-7 | 0-7 | 0-6 | **不改** | **不改** | **不改** |
-| **小核频率** | 2.0 GHz | 3.78 GHz | 1.84 GHz | 1.95 GHz + 扰 | 1.98 GHz + 扰 | 2.1 GHz + 扰 |
-| **大核频率** | 2.8 GHz | 4.04 GHz | 3.05 GHz | 2.75 GHz + 扰 | 2.55 GHz + 扰 | 3.2 GHz + 扰 |
-| **超大核** | — | — | — | — | — | 3.88 GHz + 扰 |
-| **thermal** | 37200 | 31800 | 34600 | 36992 + 扰 | 41280 + 扰 | 40520 + 扰 |
-| **刷新率** | 144 Hz | 144 Hz | 144 Hz | 144 Hz | 144 Hz | 144 Hz |
-| **SELinux** | untrusted_app | untrusted_app | untrusted_app | untrusted_app | untrusted_app | untrusted_app |
-
-render.c 中各分支的证据位置：
-- cpuinfo → `fps_build_cpuinfo()` `render.c:61-97`
-- meminfo → `fps_build_meminfo()` `render.c:99-136`
-- /proc/version → `fps_build_proc_version()` `render.c:138-155`
-- uname → `fps_build_uname()` `render.c:389-430`
-- boot_id → `fps_build_boot_id()` `render.c:157-199`
-- cpufreq → `fps_cpufreq_cluster_value()` `render.c:228-244`
-- thermal → `fps_build_thermal()` `render.c:368-387`
-- 刷新率 → `fps_build_refresh_rate()` `render.c:247-260`
-- SELinux → `fps_build_selinux_context()` `render.c:262-270`
-
----
-
-## 目标路径全景
-
-来自 `targets.c:59-90` `fps_is_target_path()` 的完整列表：
-
-### procfs
-
-| 路径 | 伪装内容 |
-|---|---|
-| `/proc/cpuinfo` | CPU 型号、BogoMIPS、Hardware |
-| `/proc/meminfo` | 内存容量（MemTotal/Free/Available） |
-| `/proc/version` | 内核版本字符串 |
-| `/proc/sys/kernel/random/boot_id` | 启动 UUID |
-| `/proc/device-tree/chosen/atag,devinfo` | SoC 平台/board_id |
-| `/proc/self/attr/prev` | SELinux 上下文 |
-| `/proc/thread-self/attr/current` | SELinux 上下文 |
-
-### sysfs
-
-| 路径模式 | 伪装内容 |
-|---|---|
-| `/sys/devices/system/cpu/online` | CPU 在线数 |
-| `/sys/devices/system/cpu/present` | CPU 在位掩码 |
-| `/sys/devices/system/cpu/possible` | CPU 最大数 |
-| `/sys/devices/system/cpu/*/cpufreq/cpuinfo_max_freq` | 最高频率 |
-| `/sys/devices/system/cpu/*/cpufreq/cpuinfo_min_freq` | 最低频率 |
-| `/sys/devices/system/cpu/*/cpufreq/scaling_cur_freq` | 当前频率 |
-| `/sys/class/thermal/thermal_zone*` | 温度 |
-| `/sys/class/graphics/fb0/modes` | 显示模式 |
-| `/sys/class/graphics/fb0/mode` | 分辨率+刷新率 |
-| `*/drm/*/mode` | DRM 显示模式 |
-| `*/refresh_rate` / `*/peak_refresh_rate` / `*/min_refresh_rate` | 刷新率 |
-| `*/fps` / `*/dfps` | 刷新率 |
-| `/sys/fs/selinux/context` | SELinux 上下文 |
-
-### build.prop 文本路径
-
-| 匹配条件 | 伪装内容 |
-|---|---|
-| 包含 `build.prop` 的路径 | brand/manufacturer/device/model/product/fingerprint/serial/IMEI |
-
-### Property mmap 文件 (sefile)
-
-`targets.c:25-50` 列出 20+ 个 `/dev/__properties__/u:object_r:*:s0` 路径，其中包括：
-
-| sefile 标签 | 伪装的 key 类型 |
-|---|---|
-| `build_prop`, `build_bootimage_prop`, `build_odm_prop`, `build_attestation_prop` | fingerprint, model, device, product, platform, manufacturer, bootloader, boot_reason |
-| `fingerprint_prop` | 同上 |
-| `serialno_prop`, `sno_prop`, `vendor_sno_prop`, `miui_sno_prop` | serial |
-| `deviceid_prop`, `vendor_deviceid_prop`, `miui_deviceid_prop` | IMEI |
-| `cpu_variant_prop`, `soc_prop`, `vendor_mtk_soc_prop`, `vendor_qcom_soc_prop`, `vendor_soc_prop` | model, platform, manufacturer, fingerprint |
-| `bootloader_prop` | bootloader 版本 |
-| `bootloader_boot_reason_prop`, `last_boot_reason_prop` | boot reason |
-| 包含 `imei`/`serial`/`sno`/`deviceid` 的路径 | 对应的 IMEI / serial |
-
-### stat 文件 size 改写
-
-所有上述 `/dev/__properties__/_` 路径的 `newfstatat` 返回值中 `st_size` 被改写为 `0x20000`（`hooks.c:70`），确保 APP 读取到的 property 映射区大小足够覆盖替换内容。
-
----
-
-## 运行时控制接口
-
-通过 KPM 的 `ctl0` 接口控制，处理函数 `fps_control0()` 在 `control.c`。
-
-### 使用方式
-
-```bash
-# 写入 /sys/kernel/kpm/fingerprint_shield/ctl0 或通过 KPM 工具
-
-# 设置目标 APP
-echo "uid=10123" > /sys/kernel/kpm/fingerprint_shield/ctl0
-
-# 取消目标
-echo "uid=off"   > /sys/kernel/kpm/fingerprint_shield/ctl0
-
-# 切换 profile
-echo "stealth_apple" > /sys/kernel/kpm/fingerprint_shield/ctl0
-echo "stealth_qcom"  > /sys/kernel/kpm/fingerprint_shield/ctl0
-echo "apple"          > /sys/kernel/kpm/fingerprint_shield/ctl0
-
-# 精细调节
-echo "log=0 enable=1 uname_lite=1"        > ...
-echo "bootid_lite=1 mmap_audit=0"         > ...
-echo "log=0 enable=1 stealth_apple qcomlite"
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=stealth_apple,enable=1,log=0,mmap_audit=0,uname_lite=1,bootid_lite=1
 ```
 
-### 支持参数一览
+特点：
 
-来自 `control.c:40-65` + `config.c`：
+- 使用 slot 池轮换
+- 更适合压低日志噪声
+- `uname` 和 `boot_id` 只在 lite 打开时改动
 
-| 参数 | 类型 | 说明 |
-|---|---|---|
-| `uid=<十进制>` | UID | 设置目标进程 |
-| `uid=off` | UID | 取消目标 |
-| `enable=0|1` | 开关 | 关闭/开启模块 |
-| `log=0|1` | 开关 | 关闭/开启事件日志 |
-| `profile=<名称>` | Profile | 见下方 |
-| `android` / `apple` / `hybrid` / `stealth` | 快捷 | 设置 profile |
-| `stealth_apple` / `applelite` | 快捷 | 设置 stealth_apple profile |
-| `stealth_qcom` / `qcomlite` | 快捷 | 设置 stealth_qcom profile |
-| `uname_lite=0|1` / `uname-lite` / `unamelite` | 开关 | stealth 下是否改 uname |
-| `bootid_lite=0|1` / `bootid-lite` / `bootidlite` | 开关 | stealth 下是否扰动 boot_id |
-| `mmap_audit=0|1` | 开关 | 是否记录 mmap 替换日志 |
-| `clear` | 动作 | 重置所有状态到默认值 |
+### 4. Stealth Qualcomm-like
 
-Profile 解析规则 (`config.c:30-50`)：子串匹配，按优先级 `stealth_qcom` > `stealth_apple` > `stealth` > `hybrid` > `apple` > `android`。
-
-### 返回格式
-
-`control.c:66-73`：
-```
-ok enable=1 log=1 profile=android uname_lite=0 bootid_lite=0 mmap_audit=1 focus_uid_set=1 focus_uid=10123 seq=42
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=stealth_qcom,enable=1,log=0,mmap_audit=0,uname_lite=1,bootid_lite=1
 ```
 
----
+特点：
 
-## 编译与构建
+- 使用 qcom slot 池轮换
+- 适合想伪装成 Qualcomm 平台设备的场景
 
-`components.cmake` 引入外部依赖：
-- `shared/trace/symbols.c` — 符号解析（`init_symbols()` 在 `symbols.h` 声明，module.c:23 调用）
+### 5. 最小日志交付配置
 
-链接脚本 `module.lds` 将 `.kpm.info` / `.kpm.init` / `.kpm.ctl0` / `.kpm.ctl1` / `.kpm.exit` 段合并到 `.kpm` 输出段。
-
-### 宿主测试
-
-```bash
-cd <project_root>
-./modules/fingerprint_shield/test/run_host_tests.sh
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=android,enable=1,log=0,mmap_audit=0
 ```
 
-编译三个源文件 `config.c + targets.c + test/host_tests.c` 为独立可执行文件，以 `FPS_HOST_TEST` 宏禁用内核头文件依赖。测试覆盖：
-- Profile 参数解析 (`test_profile_parser`)
-- 目标路径匹配 (`test_target_paths`)
-- 文本切片函数 (`test_slice_text`)
-- Property mmap 扫描替换 (`test_property_scan`)
+特点：
 
----
+- 关闭事件日志
+- 关闭 mmap 审计日志
+- 更适合非排障使用
 
-## 设计要点摘要
+## 加载与使用
 
-1. **不修改内核真实状态** — 所有修改只在 syscall 返回前改写用户空间 buffer，不改变内核数据结构。
-2. **精确命中** — 只影响一个 UID，不串扰其他进程。
-3. **fd 追踪完整性** — 开放两次查找（hash 直查→线性扫描），防 hash 碰撞导致漏改。
-4. **mmap 复写** — 对 Android property 的 mmap 路径做后扫描替换，弥补 read hook 无法覆盖的内存映射路径。
-5. **Session 隔离** — 每个目标进程使用独立的身份 slot、IMEI、serial、hash seed，跨进程不一致。
-6. **段式读取支持** — `spoof_read_pos` + lseek 追踪保证 `read` 分多次读也能拿到完整伪造内容。
-7. **不改变替换长度** — `fps_replace_in_place()` 只覆盖前 N 字节，不改变缓冲区总长度，避免越界。
+### 1. 构建
+
+```sh
+cmake --build build --target fingerprint_shield
+```
+
+产物：
+
+```text
+build/fingerprint_shield/fingerprint_shield.kpm
+```
+
+### 2. 设备侧加载
+
+本模块已经适配 `KPatch-Next` 的设备侧 `kpatch` 控制面。
+
+```sh
+adb push build/fingerprint_shield/fingerprint_shield.kpm /data/local/tmp/fingerprint_shield.kpm
+adb shell su -c 'PATH=/data/adb/modules/KPatch-Next/bin:$PATH kpatch kpm load /data/local/tmp/fingerprint_shield.kpm'
+```
+
+### 3. 配置目标 UID
+
+```sh
+adb shell su -c 'PATH=/data/adb/modules/KPatch-Next/bin:$PATH kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=10262,profile=android,enable=1,log=1,mmap_audit=1'
+```
+
+### 4. 验证
+
+```sh
+adb shell su 10262 -c 'head -n 6 /proc/cpuinfo'
+adb shell su 10262 -c 'head -n 5 /proc/meminfo'
+adb shell su 10262 -c 'cat /proc/sys/kernel/random/boot_id'
+adb shell su 10262 -c 'uname -a'
+adb shell su 10262 -c 'getprop ro.product.model'
+adb shell su 10262 -c 'getprop ro.build.fingerprint'
+```
+
+## 当前已验证范围
+
+已完成本地与真机双侧验证：
+
+### 本地验证
+
+- `modules/fingerprint_shield/test/run_host_tests.sh`
+- `cmake --build build --target fingerprint_shield`
+
+### 真机验证
+
+已在目标 UID `10262` 上验证通过：
+
+- `/proc/cpuinfo`
+- `/proc/meminfo`
+- `/proc/sys/kernel/random/boot_id`
+- `uname -a`
+- `getprop ro.product.model`
+- `getprop ro.build.fingerprint`
+- 直接读取 `build_prop` property 文件文本
+
+## 设计说明
+
+模块内部大致分为这些部分：
+
+- `module.c`: KPM 入口/出口
+- `control.c`: `ctl0` 配置入口
+- `config.c`: 参数解析
+- `state.c`: 全局状态
+- `fd_map.c`: fd -> path 映射
+- `hooks.c`: syscall hook 编排
+- `identity.c`: session / identity slot / 动态 IMEI / serial
+- `render.c`: 各类伪造文本与属性内容生成
+- `targets.c`: 目标路径判断与 property 扫描替换
+- `format.c`: 模块内 `snprintf` 替代实现
+
+### read / pread 路径
+
+`read` / `pread64` 会先根据 fd 回查路径，再按目标路径构造伪造内容并写回用户空间。
+
+### mmap 路径
+
+property 文件的 `mmap` 会被复制到内核缓冲区，扫描替换后再写回映射区。
+
+### getprop 路径
+
+当前实现除了 `mmap/read` 路径外，还保留了一个严格约束的 stdout 兜底：
+
+- 仅对 `comm=getprop`
+- 仅在输出内容精确匹配已知真实值时生效
+
+这是为了确保真机上 `getprop` 的最终输出与 spoof 结果一致。
+
+## 注意事项
+
+### 1. 默认不会生效
+
+模块加载后虽然默认 `enable=1`，但 `focus_uid_set=0`，所以默认不会影响任何进程。
+
+### 2. 目标 UID 必须准确
+
+请先确认目标包 UID，再配置模块：
+
+```sh
+adb shell dumpsys package <包名> | grep userId=
+```
+
+### 3. 这是定向模块，不是全局系统补丁
+
+设计目标是只影响单个 UID，不是修改整机对所有进程的可见结果。
+
+### 4. property 路径仍有工程折中
+
+虽然真机 `getprop` 已经打通，但当前实现仍保留少量 device-oriented fallback 与 stdout 兜底逻辑。
+
+这意味着：
+
+- 它更偏“工程可用”
+- 不是一个完全纯粹的 property-area 结构解析实现
+
+### 5. 并发风险已下降，但仍建议保守使用
+
+当前状态和 fd 映射已经恢复同步，不再是空锁实现，但这仍是内核侧 hook 模块，建议只在明确目标场景里使用，不要长期无差别挂在复杂多进程环境中。
+
+### 6. 日志可能暴露行为
+
+`log=1` 时会记录命中路径与部分 spoof 事件。正式使用时如果不需要排障，建议关闭：
+
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield log=0
+```
+
+### 7. `getprop` 路径是双层方案
+
+当前 `getprop` 的效果由两层共同保证：
+
+- property 文件 `read/mmap` 替换
+- 受限 stdout `write/writev` 兜底
+
+所以如果你在设备上只验证 `getprop`，不代表模块只改了 `getprop`。  
+它实际上还会改 `/proc` / sysfs / property 文件 / `uname` 这些底层读取路径。
+
+### 8. 建议先开日志，验证通过后再关
+
+推荐流程：
+
+1. 先用：
+   - `log=1`
+   - `mmap_audit=1`
+2. 确认目标 UID 的几个关键路径已命中
+3. 再切换到：
+   - `log=0`
+   - `mmap_audit=0`
+
+这样排障成本最低。
+
+## 已知限制
+
+- 真机验证目前是基于你提供的设备环境完成的，不代表所有 ROM / 所有 property 布局都完全一致。
+- `getprop` 这条链路依赖 `mmap` 路径和受限 stdout 兜底共同完成。
+- `pid/tgid` 在某些内核环境下可能回退到 task-key，而不是完全语义正确的真实 pid/tgid。
+
+## 调试建议
+
+查看模块是否已加载：
+
+```sh
+adb shell su -c 'PATH=/data/adb/modules/KPatch-Next/bin:$PATH kpatch kpm list'
+```
+
+查看模块信息：
+
+```sh
+adb shell su -c 'PATH=/data/adb/modules/KPatch-Next/bin:$PATH kpatch kpm info kpm-fingerprint-shield'
+```
+
+查看日志：
+
+```sh
+adb shell su -c 'dmesg | grep "\\[fps\\]" | tail -n 200'
+```
+
+卸载模块：
+
+```sh
+adb shell su -c 'PATH=/data/adb/modules/KPatch-Next/bin:$PATH kpatch kpm unload kpm-fingerprint-shield'
+```
+
+## 排障 Checklist
+
+如果模块“看起来没生效”，按这个顺序查：
+
+### 1. 确认模块已加载
+
+```sh
+adb shell su -c 'PATH=/data/adb/modules/KPatch-Next/bin:$PATH kpatch kpm list'
+```
+
+确认列表里有：
+
+```text
+kpm-fingerprint-shield
+```
+
+### 2. 确认 `ctl0` 参数已生效
+
+执行一次配置命令后看返回：
+
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=android,enable=1,log=1,mmap_audit=1
+```
+
+返回里至少要看到：
+
+- `enable=1`
+- `focus_uid_set=1`
+- `focus_uid=<TARGET_UID>`
+
+### 3. 确认你测试的进程 UID 正确
+
+很多“没生效”其实是 UID 打错了。
+
+```sh
+adb shell dumpsys package <package> | grep userId=
+```
+
+或直接在目标 UID 下执行：
+
+```sh
+adb shell su <TARGET_UID> -c 'id'
+```
+
+### 4. 先测最稳定的路径
+
+优先测这些：
+
+```sh
+adb shell su <TARGET_UID> -c 'head -n 6 /proc/cpuinfo'
+adb shell su <TARGET_UID> -c 'head -n 5 /proc/meminfo'
+adb shell su <TARGET_UID> -c 'cat /proc/sys/kernel/random/boot_id'
+adb shell su <TARGET_UID> -c 'uname -a'
+```
+
+因为这些路径最容易看到结果。
+
+### 5. 再测 property 路径
+
+```sh
+adb shell su <TARGET_UID> -c 'getprop ro.product.model'
+adb shell su <TARGET_UID> -c 'getprop ro.build.fingerprint'
+adb shell su <TARGET_UID> -c 'head -n 8 /dev/__properties__/u:object_r:build_prop:s0'
+```
+
+### 6. 看 `dmesg` 是否有命中日志
+
+```sh
+adb shell su -c 'dmesg | grep "\\[fps\\]" | tail -n 200'
+```
+
+重点看是否出现：
+
+- `ctl0`
+- `stage=open`
+- `stage=spoof`
+- `stage=mmap`
+
+### 7. 如果是 `getprop` 不生效
+
+先区分是哪层失效：
+
+- `/proc` 已变，但 `getprop` 没变  
+  说明更可能是 property 路径或 stdout 兜底问题
+
+- `build_prop` 文本读出来已变，但 `getprop` 没变  
+  说明更可能是 property mmap / `getprop` 输出链路问题
+
+- 所有路径都没变  
+  优先怀疑 UID 没命中或 `ctl0` 没配对
+
+## 交付建议
+
+如果你准备把它当“长期常驻模块”使用，建议：
+
+### 推荐上线参数
+
+```sh
+kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=android,enable=1,log=0,mmap_audit=0
+```
+
+### 推荐保留习惯
+
+- 升级 ROM 后重新验证一次
+- 目标 APP 大版本更新后重新验证一次
+- 修改 profile 后重新验证 `/proc` 与 `getprop`
+
+### 不建议的做法
+
+- 不验证 UID 就直接开
+- 长期开 `log=1`
+- 同时把很多不相关进程都设成目标
+- 把当前实现当成“所有 Android ROM 通用”的无差别方案
+
+## 相关文件
+
+- [module.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/module.c)
+- [hooks.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/hooks.c)
+- [targets.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/targets.c)
+- [identity.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/identity.c)
+- [render.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/render.c)
+- [state.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/state.c)
+- [fd_map.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/fd_map.c)
+- [config.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/config.c)
+- [control.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/control.c)
+- [format.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/format.c)
+- [fps.h](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/fps.h)
+- [test/host_tests.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/test/host_tests.c)
+- [test/run_host_tests.sh](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/test/run_host_tests.sh)
