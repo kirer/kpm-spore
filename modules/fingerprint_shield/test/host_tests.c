@@ -85,6 +85,9 @@ static void test_target_paths(void)
 {
     expect_true(fps_is_target_path("/proc/sys/kernel/random/boot_id"), "boot_id is target path");
     expect_true(fps_is_target_path("/dev/__properties__/u:object_r:build_prop:s0"), "property path target");
+    expect_true(!fps_is_target_path("/proc/thread-self/attr/current"), "selinux thread attr excluded");
+    expect_true(!fps_is_target_path("/proc/self/attr/prev"), "selinux prev attr excluded");
+    expect_true(!fps_is_target_path("/sys/fs/selinux/context"), "selinux sysfs context excluded");
     expect_true(!fps_is_target_path("/data/local/tmp/other"), "non target path");
 }
 

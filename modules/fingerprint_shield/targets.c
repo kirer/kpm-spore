@@ -61,31 +61,17 @@ int fps_is_target_path(const char *path)
     if (strcmp(path, "/proc/cpuinfo") == 0) return 1;
     if (strcmp(path, "/proc/meminfo") == 0) return 1;
     if (strcmp(path, "/proc/version") == 0) return 1;
-    if (strcmp(path, "/proc/device-tree/chosen/atag,devinfo") == 0) return 1;
+    if (strcmp(path, "/proc/cpuinfo") == 0) return 1;
+    if (strcmp(path, "/proc/meminfo") == 0) return 1;
+    if (strcmp(path, "/proc/version") == 0) return 1;
     if (strcmp(path, "/proc/sys/kernel/random/boot_id") == 0) return 1;
-    if (strcmp(path, "/proc/self/attr/prev") == 0) return 1;
-    if (strcmp(path, "/proc/thread-self/attr/current") == 0) return 1;
-    if (fps_is_property_file_path(path)) return 1;
-    if (strstr(path, "build.prop")) return 1;
-    if (strstr(path, "imei")) return 1;
-    if (strstr(path, "deviceid")) return 1;
-    if (strstr(path, "serial")) return 1;
-    if (strstr(path, "sno")) return 1;
-    if (strstr(path, "/devices/system/cpu/online")) return 1;
-    if (strstr(path, "/devices/system/cpu/present")) return 1;
-    if (strstr(path, "/devices/system/cpu/possible")) return 1;
-    if (strstr(path, "/cpufreq/cpuinfo_max_freq")) return 1;
-    if (strstr(path, "/cpufreq/cpuinfo_min_freq")) return 1;
-    if (strstr(path, "/cpufreq/scaling_cur_freq")) return 1;
-    if (strstr(path, "/thermal_zone")) return 1;
-    if (strstr(path, "refresh_rate")) return 1;
-    if (strstr(path, "peak_refresh_rate")) return 1;
-    if (strstr(path, "min_refresh_rate")) return 1;
-    if (strstr(path, "/fps")) return 1;
-    if (strstr(path, "/dfps")) return 1;
-    if (strstr(path, "/drm/") && strstr(path, "/mode")) return 1;
-    if (strstr(path, "/sys/fs/selinux/context")) return 1;
-
+    if (strcmp(path, "/sys/devices/system/cpu/online") == 0) return 1;
+    if (strcmp(path, "/sys/devices/system/cpu/present") == 0) return 1;
+    if (strcmp(path, "/sys/devices/system/cpu/possible") == 0) return 1;
+    if (strstr(path, "/cpufreq/scaling_cur_freq") != NULL) return 1;
+    if (strstr(path, "/cpufreq/cpuinfo_max_freq") != NULL) return 1;
+    if (strstr(path, "/cpufreq/cpuinfo_min_freq") != NULL) return 1;
+    if (strstr(path, "/thermal_zone") != NULL) return 1;
     return 0;
 }
 

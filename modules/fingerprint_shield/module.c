@@ -30,6 +30,9 @@ static long fingerprint_shield_init(const char *args, const char *event, void *_
         return FPS_FAILED;
     }
 
+    fps_resolve_pid_funcs();
+    fps_init_targets();
+
     ret = fps_install_hooks();
     if (ret != FPS_SUCCESS) {
         pr_err("[fps] install hooks failed: %d\n", ret);

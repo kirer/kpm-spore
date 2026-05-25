@@ -16,6 +16,19 @@
 #include <ktypes.h>
 #include <kpmodule.h>
 #include <stdarg.h>
+/* Local IS_ERR/PTR_ERR implementation (no linux/err.h in KPM headers) */
+#ifndef IS_ERR
+#define IS_ERR(x) ((unsigned long)(x) >= (unsigned long)-4095UL)
+#define PTR_ERR(x) ((long)(x))
+#define ERR_PTR(x) ((void *)((long)(x)))
+#endif
+
+/* Hardcoded f_path offset in struct file (auto-discovered: 0x10) */
+#define FPS_FILE_F_PATH_OFFSET 0x10
+
+/* Forward declarations for PID/TGID resolution via kallsyms */
+struct pid;
+struct pid_namespace;
 #endif
 
 #define FPS_SUCCESS 0
@@ -33,6 +46,7 @@
 #define __NR_openat      56
 #define __NR_openat2     437
 #define __NR_close       57
+#define __NR_ioctl       29
 #define __NR_lseek       62
 #define __NR_uname       160
 #define __NR_newfstatat  79
@@ -188,6 +202,8 @@ long fps_control0(const char *args, char *__user out_msg, int outlen);
 int fps_install_hooks(void);
 void fps_uninstall_hooks(void);
 void fps_clear_write_states(void);
+void fps_resolve_pid_funcs(void);
+void fps_init_targets(void);
 
 #ifdef FPS_HOST_TEST
 static inline void fps_inline_lock_acquire(struct fps_inline_lock *lock)

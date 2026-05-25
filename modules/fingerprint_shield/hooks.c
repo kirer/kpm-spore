@@ -16,6 +16,7 @@
 #include "symbols.h"
 #include "fps.h"
 
+
 #define FPS_AT_FDCWD (-100)
 #define FPS_RESOLVE_NO_XDEV      0x01
 #define FPS_RESOLVE_NO_MAGICLINKS 0x02
@@ -88,6 +89,7 @@ static int g_compat_llseek_hooked;
 static int g_compat_uname_hooked;
 static int g_compat_fstatat64_hooked;
 static int g_compat_mmap2_hooked;
+
 static struct fps_inline_lock g_write_state_lock;
 
 struct fps_write_state {
@@ -104,17 +106,164 @@ void fps_clear_write_states(void)
     fps_inline_lock_release(&g_write_state_lock);
 }
 
+/*
+ * Resolved function pointers (resolved at init via kallsyms).
+ */
+static pid_t (*fps_kf_task_pid_nr_ns)(struct task_struct *task, enum pid_type type, struct pid_namespace *ns);
+static struct pid_namespace *fps_kf_init_pid_ns;
+static struct file *(*fps_kf_fget)(unsigned int fd);
+static void (*fps_kf_fput)(struct file *file);
+static char *(*fps_kf_d_path)(struct path *path, char *buf, int buflen);
+
+/*
+ * Target file dentry/mnt pairs, resolved at init via kern_path.
+ * Used to identify files in the read hook without knowing struct file layout.
+ */
+struct fps_target_file {
+    void *dentry;       /* actually struct dentry *, opaque */
+    void *mnt;          /* actually struct vfsmount *, opaque */
+    const char *path;
+};
+
+#define FPS_TARGET_COUNT 8
+static struct fps_target_file g_targets[FPS_TARGET_COUNT];
+static int g_target_count;
+
+/* Resolved kernel functions */
+static int (*fps_kf_kern_path)(const char *, unsigned int, void *);
+static struct file *(*fps_kf_filp_open)(const char *, int, int);
+static int (*fps_kf_filp_close)(struct file *, void *);
+
+void fps_resolve_pid_funcs(void)
+{
+    fps_kf_task_pid_nr_ns = (void *)kallsyms_lookup_name("__task_pid_nr_ns");
+    fps_kf_init_pid_ns = (struct pid_namespace *)kallsyms_lookup_name("init_pid_ns");
+    fps_kf_fget = (void *)kallsyms_lookup_name("fget");
+    fps_kf_fput = (void *)kallsyms_lookup_name("fput");
+    fps_kf_d_path = (void *)kallsyms_lookup_name("d_path");
+    fps_kf_kern_path = (void *)kallsyms_lookup_name("kern_path");
+    fps_kf_filp_open = (void *)kallsyms_lookup_name("filp_open");
+    fps_kf_filp_close = (void *)kallsyms_lookup_name("filp_close");
+}
+
+/* Discovered f_path offset in struct file, -1 = unknown */
+static int g_f_path_offset = -1;
+
+static void fps_add_target(const char *path)
+{
+    char buf[16];  /* struct path = { struct vfsmount *, struct dentry * } */
+    void *d;
+    void *m;
+
+    if (g_target_count >= FPS_TARGET_COUNT || !fps_kf_kern_path) {
+        return;
+    }
+    if (fps_kf_kern_path(path, 0, buf) != 0) {
+        return;
+    }
+    d = *(void **)(buf + 0);
+    m = *(void **)(buf + 8);
+    if (!d || !m) {
+        return;
+    }
+    /*
+     * On first target, try to discover f_path offset by opening the file
+     * and scanning for the matching dentry/mnt pair.
+     */
+    if (g_target_count == 0 && g_f_path_offset < 0) {
+        struct file *test_file;
+        int off;
+
+        pr_info("[fps] kern_path dentry=%lx mnt=%lx\n",
+                (unsigned long)d, (unsigned long)m);
+        test_file = fps_kf_filp_open ? fps_kf_filp_open(path, 0, 0) : NULL;
+        if (test_file && !IS_ERR(test_file)) {
+            pr_info("[fps] filp_open file=%lx\n", (unsigned long)test_file);
+            for (off = 0; off <= 0x200; off += 8) {
+                void *fd = *(void **)((char *)test_file + off);
+                void *fm = *(void **)((char *)test_file + off + 8);
+                if (fd == d && fm == m) {
+                    g_f_path_offset = off;
+                    pr_info("[fps] f_path offset found: 0x%x\n", off);
+                    break;
+                }
+            }
+            if (g_f_path_offset < 0) {
+                /* dump first few bytes to debug */
+                pr_info("[fps] f_path NOT found. file[0x00-0x20]: %lx %lx %lx %lx\n",
+                    *(unsigned long *)((char *)test_file + 0),
+                    *(unsigned long *)((char *)test_file + 8),
+                    *(unsigned long *)((char *)test_file + 16),
+                    *(unsigned long *)((char *)test_file + 24));
+            }
+            fps_kf_filp_close(test_file, NULL);
+        } else {
+            pr_info("[fps] filp_open failed: %ld\n",
+                    IS_ERR(test_file) ? PTR_ERR(test_file) : -1);
+        }
+    }
+
+    g_targets[g_target_count].dentry = d;
+    g_targets[g_target_count].mnt = m;
+    g_targets[g_target_count].path = path;
+    g_target_count++;
+}
+
+void fps_init_targets(void)
+{
+    g_target_count = 0;
+    g_f_path_offset = -1;
+    fps_add_target("/proc/cpuinfo");
+    fps_add_target("/proc/meminfo");
+    fps_add_target("/proc/version");
+    fps_add_target("/proc/sys/kernel/random/boot_id");
+    fps_add_target("/sys/devices/system/cpu/online");
+    fps_add_target("/sys/devices/system/cpu/present");
+    fps_add_target("/sys/devices/system/cpu/possible");
+}
+
+/*
+ * Identify file by sampling its read content.
+ * Bypasses need for fd→path mapping (which requires openat hooks that crash).
+ */
+static const char *fps_identify_by_sample(const char *sample, unsigned long len)
+{
+    if (!sample || len == 0) return NULL;
+    if (strstr(sample, "Processor") != NULL) return "/proc/cpuinfo";
+    if (strstr(sample, "MemTotal") != NULL) return "/proc/meminfo";
+    if (strstr(sample, "Linux version") != NULL) return "/proc/version";
+    /* UUID format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx */
+    if (len >= 36 && sample[8] == '-' && sample[13] == '-' &&
+        sample[18] == '-' && sample[23] == '-')
+        return "/proc/sys/kernel/random/boot_id";
+    if (strstr(sample, "BogoMIPS") != NULL) return "/proc/cpuinfo";
+    return NULL;
+}
+
+static int fps_fd_to_path(int fd, char out[FPS_PATH_MAX])
+{
+    (void)fd;
+    out[0] = '\0';
+    return 0;
+}
+
 static int fps_current_tgid(void)
 {
-    int tgid;
+    pid_t nr;
 
     if (!current) {
         return 0;
     }
     if (task_struct_offset.tgid_offset > 0) {
-        tgid = *(int *)(((uintptr_t)current) + task_struct_offset.tgid_offset);
-        if (tgid > 0) {
-            return tgid;
+        nr = *(int *)(((uintptr_t)current) + task_struct_offset.tgid_offset);
+        if (nr > 0) {
+            return (int)nr;
+        }
+    }
+    if (fps_kf_task_pid_nr_ns && fps_kf_init_pid_ns) {
+        nr = fps_kf_task_pid_nr_ns(current, PIDTYPE_TGID, fps_kf_init_pid_ns);
+        if (nr > 0) {
+            return (int)nr;
         }
     }
     return (int)(((uintptr_t)current >> 4) & 0x7fffffffU);
@@ -122,15 +271,21 @@ static int fps_current_tgid(void)
 
 static int fps_current_pid(void)
 {
-    int pid;
+    pid_t nr;
 
     if (!current) {
         return 0;
     }
     if (task_struct_offset.pid_offset > 0) {
-        pid = *(int *)(((uintptr_t)current) + task_struct_offset.pid_offset);
-        if (pid > 0) {
-            return pid;
+        nr = *(int *)(((uintptr_t)current) + task_struct_offset.pid_offset);
+        if (nr > 0) {
+            return (int)nr;
+        }
+    }
+    if (fps_kf_task_pid_nr_ns && fps_kf_init_pid_ns) {
+        nr = fps_kf_task_pid_nr_ns(current, PIDTYPE_PID, fps_kf_init_pid_ns);
+        if (nr > 0) {
+            return (int)nr;
         }
     }
     return (int)(((uintptr_t)current >> 4) & 0x7fffffffU);
@@ -633,7 +788,6 @@ static void fps_open_after_hook(hook_fargs4_t *args, void *udata)
     }
 
     is_dir = fps_open_path_is_dir_hint(raw_path, path, (unsigned long long)flags);
-    fps_refresh_identity_session(&meta);
     fps_fd_put(meta.tgid, fd, is_dir, path);
 
     if (g_fps.log_events && fps_is_target_path(path)) {
@@ -686,7 +840,6 @@ static void fps_openat2_after_hook(hook_fargs4_t *args, void *udata)
     }
 
     is_dir = fps_open_path_is_dir_hint(raw_path, path, how.flags);
-    fps_refresh_identity_session(&meta);
     fps_fd_put(meta.tgid, fd, is_dir, path);
 
     if (g_fps.log_events && fps_is_target_path(path)) {
@@ -793,16 +946,10 @@ static void fps_read_common(const char *op, hook_fargs4_t *args, int fd, char __
         return;
     }
 
-    if (!fps_fd_get(meta.tgid, fd, path)) {
-        return;
-    }
-    if (!fps_is_target_path(path)) {
-        return;
-    }
-    if (track_fd_pos && !fps_fd_get_read_pos(meta.tgid, fd, &spoof_offset)) {
-        return;
-    }
+    /* Content-based identification: clear path and identify by sample */
+    path[0] = '\0';
 
+    /* Sample the read content (for content-based identification & spoofing) */
     sample[0] = '\0';
     sample_len = (unsigned long)ret;
     if (sample_len > len) {
@@ -811,12 +958,78 @@ static void fps_read_common(const char *op, hook_fargs4_t *args, int fd, char __
     if (sample_len >= sizeof(sample)) {
         sample_len = sizeof(sample) - 1;
     }
-    if (sample_len > 0 && kf_raw_copy_from_user) {
-        if (kf_raw_copy_from_user(sample, user_buf, sample_len) == 0) {
-            sample[sample_len] = '\0';
+    if (sample_len > 0) {
+        /* Use compat_strncpy_from_user (always available) instead of kf_raw_copy_from_user */
+        long copied = compat_strncpy_from_user(sample, user_buf, sample_len);
+        if (copied > 0) {
+            sample[sample_len - 1] = '\0';
         } else {
             sample[0] = '\0';
         }
+    }
+    if (g_fps.log_events && g_fps.seq < 20 && sample[0]) {
+        char first48[49];
+        memcpy(first48, sample, 48);
+        first48[48] = '\0';
+        pr_info("[fps] sample[%.48s]\n", first48);
+    }
+
+    /* Fallback: identify file by its content signature */
+    if (!path[0] && sample[0]) {
+        const char *identified = fps_identify_by_sample(sample, sample_len);
+        if (g_fps.log_events && g_fps.seq < 100) {
+            char first16[17];
+            memcpy(first16, sample, 16);
+            first16[16] = '\0';
+            pr_info("[fps] id: \"%.16s\" -> %s\n",
+                    first16, identified ? identified : "(null)");
+        }
+        if (identified) {
+            strncpy(path, identified, FPS_PATH_MAX - 1);
+            path[FPS_PATH_MAX - 1] = '\0';
+        }
+    }
+    if (!path[0]) {
+        return;
+    }
+    if (!fps_is_target_path(path)) {
+        return;
+    }
+    /* Skip fd_map (no openat hook, stale entries from reused fds).
+     * Always start spoof from beginning. */
+    spoof_offset = 0;
+
+    /* Property files: scan-and-replace specific values, preserve everything else */
+    if (fps_is_property_file_path(path)) {
+        unsigned long prop_len = (unsigned long)ret;
+        char *prop_buf;
+
+        if (prop_len > len) {
+            prop_len = len;
+        }
+        if (prop_len > FPS_TEXT_MAX) {
+            prop_len = FPS_TEXT_MAX;
+        }
+        if (prop_len > 0 && kf_vmalloc && kf_raw_copy_from_user) {
+            prop_buf = (char *)kf_vmalloc(prop_len + 1);
+            if (prop_buf) {
+                if (kf_raw_copy_from_user(prop_buf, user_buf, prop_len) == 0) {
+                    prop_buf[prop_len] = '\0';
+                    fps_scan_property_buffer(path, prop_buf, prop_len,
+                                              fps_build_property_value);
+                    compat_copy_to_user(user_buf, prop_buf, prop_len);
+                }
+                if (kf_vfree) {
+                    kf_vfree(prop_buf);
+                }
+            }
+        }
+        if (g_fps.log_events) {
+            pr_info("[fps] seq=%lu stage=prop-scan uid=%u pid=%d tgid=%d comm=%s path=%s size=%lu\n",
+                    fps_next_seq(), (unsigned int)meta.uid, meta.pid,
+                    meta.tgid, meta.comm, path, prop_len);
+        }
+        return;
     }
 
     out_len = fps_build_for_path(path, out, sizeof(out), sample);
@@ -831,11 +1044,8 @@ static void fps_read_common(const char *op, hook_fargs4_t *args, int fd, char __
         return;
     }
 
+    /* Write spoofed data. Don't modify args->ret (crashes on this kernel). */
     compat_copy_to_user(user_buf, slice, write_len);
-    args->ret = (uint64_t)write_len;
-    if (track_fd_pos) {
-        fps_fd_advance_read_pos(meta.tgid, fd, write_len);
-    }
 
     if (g_fps.log_events) {
         pr_info("[fps] seq=%lu stage=spoof uid=%u pid=%d tgid=%d comm=%s op=%s path=%s off=%lu size=%lu value=%s\n",
@@ -1011,11 +1221,87 @@ static void fps_writev_before_hook(hook_fargs3_t *args, void *udata)
 
 static void fps_read_after_hook(hook_fargs3_t *args, void *udata)
 {
-    int fd = (int)syscall_argn(args, 0);
-    char __user *buf = (char __user *)syscall_argn(args, 1);
-    unsigned long len = (unsigned long)syscall_argn(args, 2);
+    char path[FPS_PATH_MAX];
+    char sample[128];
+    char out[FPS_TEXT_MAX];
+    const char *slice = out;
+    unsigned long spoof_offset = 0;
+    unsigned long sample_len;
+    unsigned long text_len;
+    unsigned long write_len;
+    long ret = (long)args->ret;
+    int fd;
+    int out_len;
 
-    fps_read_common("read", (hook_fargs4_t *)args, fd, buf, len, 0, 1);
+    (void)udata;
+    if (ret <= 0) {
+        return;
+    }
+
+    fd = (int)syscall_argn(args, 0);
+    if (fd < 0) {
+        return;
+    }
+    {
+        struct fps_ctx meta;
+        char __user *user_buf = (char __user *)syscall_argn(args, 1);
+        unsigned long len = (unsigned long)syscall_argn(args, 2);
+
+        fps_fill_hook_ctx(&meta);
+        if (!fps_should_watch_uid(meta.uid)) {
+            return;
+        }
+
+        path[0] = '\0';
+        sample[0] = '\0';
+        sample_len = (unsigned long)ret;
+        if (sample_len > len) sample_len = len;
+        if (sample_len >= sizeof(sample)) sample_len = sizeof(sample) - 1;
+        if (sample_len > 0) {
+            long copied = compat_strncpy_from_user(sample, user_buf, sample_len);
+            if (copied > 0) sample[sample_len - 1] = '\0';
+        }
+
+        if (sample[0]) {
+            const char *identified = NULL;
+            if (strstr(sample, "Processor") != NULL ||
+                strstr(sample, "BogoMIPS") != NULL)
+                identified = "/proc/cpuinfo";
+            else if (strstr(sample, "MemTotal") != NULL)
+                identified = "/proc/meminfo";
+            else if (strstr(sample, "Linux version") != NULL)
+                identified = "/proc/version";
+            else if (sample_len >= 36 && sample[8] == '-' &&
+                     sample[13] == '-' && sample[18] == '-' && sample[23] == '-')
+                identified = "/proc/sys/kernel/random/boot_id";
+            if (identified) {
+                strncpy(path, identified, FPS_PATH_MAX - 1);
+                path[FPS_PATH_MAX - 1] = '\0';
+            }
+        }
+        if (!path[0]) return;
+        if (strstr(path, "/cpuinfo") == NULL && strstr(path, "/meminfo") == NULL &&
+            strstr(path, "/version") == NULL && strstr(path, "boot_id") == NULL &&
+            strstr(path, "/cpu/online") == NULL && strstr(path, "/cpu/present") == NULL &&
+            strstr(path, "/cpu/possible") == NULL && strstr(path, "/cpufreq/") == NULL &&
+            strstr(path, "/thermal_zone") == NULL) return;
+
+        out_len = fps_build_for_path(path, out, sizeof(out), sample);
+        if (out_len <= 0) return;
+
+        text_len = fps_resolve_text_len(out_len, sizeof(out));
+        write_len = fps_slice_text(out, text_len, spoof_offset, len, &slice);
+        if (write_len == 0) return;
+
+        compat_copy_to_user(user_buf, slice, write_len);
+        args->ret = (uint64_t)write_len;
+
+        if (g_fps.log_events) {
+            pr_info("[fps] seq=%lu stage=spoof uid=%u pid=%d tgid=%d comm=%s op=%s path=%s off=%lu size=%lu value=%s\n",
+                    fps_next_seq(), (unsigned int)meta.uid, meta.pid, meta.tgid, meta.comm, "read", path,
+                    spoof_offset, write_len, out);
+        }
+    }
 }
 
 static void fps_pread_after_hook(hook_fargs4_t *args, void *udata)
@@ -1042,7 +1328,6 @@ static void fps_uname_after_hook(hook_fargs1_t *args, void *udata)
     if (!fps_should_watch_uid(meta.uid)) {
         return;
     }
-
     if (fps_build_uname(&uts) <= 0) {
         return;
     }
@@ -1063,29 +1348,18 @@ static void fps_uname_after_hook(hook_fargs1_t *args, void *udata)
 
 static struct fps_hook_desc g_hooks[] = {
     { &g_read_hooked, __NR_read, 3, 0, NULL, (void *)fps_read_after_hook, "read" },
-    { &g_write_hooked, __NR_write, 3, 0, (void *)fps_write_before_hook, NULL, "write" },
-    { &g_writev_hooked, __NR_writev, 3, 0, (void *)fps_writev_before_hook, NULL, "writev" },
     { &g_pread_hooked, __NR_pread64, 4, 0, NULL, (void *)fps_pread_after_hook, "pread64" },
-    { &g_openat_hooked, __NR_openat, 4, 0, NULL, (void *)fps_open_after_hook, "openat" },
-    { &g_openat2_hooked, __NR_openat2, 4, 0, NULL, (void *)fps_openat2_after_hook, "openat2" },
-    { &g_close_hooked, __NR_close, 1, 0, (void *)fps_close_before_hook, NULL, "close" },
     { &g_lseek_hooked, __NR_lseek, 3, 0, NULL, (void *)fps_lseek_after_hook, "lseek" },
     { &g_uname_hooked, __NR_uname, 1, 0, NULL, (void *)fps_uname_after_hook, "uname" },
-    { &g_newfstatat_hooked, __NR_newfstatat, 4, 0, NULL, (void *)fps_after_newfstatat_common, "newfstatat" },
+    /* mmap hook disabled - causes ConfigurationController NPE
     { &g_mmap_hooked, __NR_mmap, 6, 0, NULL, (void *)fps_mmap_after_hook, "mmap" },
-    { &g_mmap2_hooked, FPS_NR_mmap2, 6, 0, NULL, (void *)fps_mmap_after_hook, "mmap2" },
+    { &g_mmap2_hooked, FPS_NR_mmap2, 6, 0, NULL, (void *)fps_mmap_after_hook, "mmap2" }, */
     { &g_compat_read_hooked, FPS_COMPAT_NR_read, 3, 1, NULL, (void *)fps_read_after_hook, "compat_read" },
-    { &g_compat_write_hooked, FPS_COMPAT_NR_write, 3, 1, (void *)fps_write_before_hook, NULL, "compat_write" },
-    { &g_compat_writev_hooked, FPS_COMPAT_NR_writev, 3, 1, (void *)fps_writev_before_hook, NULL, "compat_writev" },
     { &g_compat_pread_hooked, FPS_COMPAT_NR_pread64, 4, 1, NULL, (void *)fps_pread_after_hook, "compat_pread64" },
-    { &g_compat_openat_hooked, FPS_COMPAT_NR_openat, 4, 1, NULL, (void *)fps_open_after_hook, "compat_openat" },
-    { &g_compat_openat2_hooked, FPS_COMPAT_NR_openat2, 4, 1, NULL, (void *)fps_openat2_after_hook, "compat_openat2" },
-    { &g_compat_close_hooked, FPS_COMPAT_NR_close, 1, 1, (void *)fps_close_before_hook, NULL, "compat_close" },
     { &g_compat_lseek_hooked, FPS_COMPAT_NR_lseek, 3, 1, NULL, (void *)fps_lseek_after_hook, "compat_lseek" },
     { &g_compat_llseek_hooked, FPS_COMPAT_NR__llseek, 5, 1, NULL, (void *)fps_llseek_after_hook, "compat_llseek" },
     { &g_compat_uname_hooked, FPS_COMPAT_NR_uname, 1, 1, NULL, (void *)fps_uname_after_hook, "compat_uname" },
-    { &g_compat_fstatat64_hooked, FPS_COMPAT_NR_fstatat64, 4, 1, NULL, (void *)fps_after_newfstatat_common, "compat_fstatat64" },
-    { &g_compat_mmap2_hooked, FPS_COMPAT_NR_mmap2, 6, 1, NULL, (void *)fps_mmap_after_hook, "compat_mmap2" },
+    /* { &g_compat_mmap2_hooked, FPS_COMPAT_NR_mmap2, 6, 1, NULL, (void *)fps_mmap_after_hook, "compat_mmap2" }, */
 };
 
 int fps_install_hooks(void)
@@ -1112,6 +1386,12 @@ int fps_install_hooks(void)
         }
     }
 
+    pr_info("[fps] kf: task_pid_nr_ns=%lx init_pid_ns=%lx fget=%lx d_path=%lx targets=%d\n",
+            (unsigned long)fps_kf_task_pid_nr_ns,
+            (unsigned long)fps_kf_init_pid_ns,
+            (unsigned long)fps_kf_fget,
+            (unsigned long)fps_kf_d_path,
+            g_target_count);
     pr_info("[fps] init done hooks_ok=%d hooks_total=%lu enable=%d log=%d profile=%s uname_lite=%d bootid_lite=%d mmap_audit=%d focus_uid_set=%d focus_uid=%u\n",
             ok, total,
             g_fps.enable, g_fps.log_events, fps_profile_name(g_fps.profile),

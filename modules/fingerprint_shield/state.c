@@ -46,16 +46,15 @@ void fps_reset_state(void)
 
 int fps_should_watch_uid(uid_t uid)
 {
-    unsigned long flags;
     int enable;
     int focus_uid_set;
     uid_t focus_uid;
 
-    fps_state_lock(&flags);
+    /* Lock-free read: on ARM64, aligned 32-bit reads are atomic.
+     * Preemption-safe: only called from syscall hooks in process context. */
     enable = g_fps.enable;
     focus_uid_set = g_fps.focus_uid_set;
     focus_uid = g_fps.focus_uid;
-    fps_state_unlock(flags);
 
     if (!enable) {
         return 0;

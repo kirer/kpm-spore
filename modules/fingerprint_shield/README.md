@@ -557,6 +557,127 @@ kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=android,en
 - 同时把很多不相关进程都设成目标
 - 把当前实现当成“所有 Android ROM 通用”的无差别方案
 
+## 测试流程（当前版本验证步骤）
+
+### 前提
+
+- 手机已连接 adb，已 root（KernelSU）
+- 模块已编译并推送到 `/data/local/tmp/fingerprint_shield.kpm`
+
+### 1. 模块加载与配置
+
+```bash
+# 卸载旧模块（如有）
+adb shell 'su -c "PATH=/data/adb/modules/KPatch-Next/bin:\$PATH kpatch kpm unload kpm-fingerprint-shield"'
+
+# 加载新模块
+adb shell 'su -c "PATH=/data/adb/modules/KPatch-Next/bin:\$PATH kpatch kpm load /data/local/tmp/fingerprint_shield.kpm"'
+
+# 配置目标 UID 和伪装参数
+# uid=<目标进程UID>  profile=stealth_apple  uname_lite=1 启用uname伪装
+adb shell 'su -c "PATH=/data/adb/modules/KPatch-Next/bin:\$PATH kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=stealth_apple,enable=1,log=0,mmap_audit=0,uname_lite=1"'
+
+# 验证返回包含：
+# ok enable=1 focus_uid_set=1 focus_uid=<TARGET_UID> uname_lite=1
+```
+
+### 2. 用 C 测试程序完整验证（推荐）
+
+编译测试程序（源码在 `/tmp/fps_test2.c`）：
+
+```bash
+aarch64-linux-android31-clang -static -o /tmp/fps_test2 /tmp/fps_test2.c
+adb push /tmp/fps_test2 /data/local/tmp/
+```
+
+以目标 UID 身份运行（模块只拦截目标 UID 的 syscall）：
+
+```bash
+adb shell 'su -c "/data/local/tmp/fps_test2 <TARGET_UID>"'
+```
+
+示例输出（UID=10265）：
+
+```
+=== FPS Test ===
+UID=10265
+[/proc/cpuinfo] Processor: AArch64 Processor rev 4 (aarch64)
+[/proc/meminfo] MemTotal:        8126464 kB
+[/proc/version] Linux version 6.12.58-android16 ...
+[/proc/sys/kernel/random/boot_id] 8f3c7d22-6a18-4fe8-9a5b-b5d21d8c4e71
+[/sys/devices/system/cpu/online] 0-7
+[/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq] 600000
+[uname -r] 6.12.58-android16
+=== done ===
+```
+
+各字段对比：
+
+| 字段 | 真实值（root 下读取） | 伪装值（C 测试程序输出） |
+|---|---|---|
+| `/proc/cpuinfo` | `processor: 0, BogoMIPS: 26.00` | `Processor: AArch64 Processor rev 4` |
+| `/proc/meminfo` | `MemTotal: 7657668 kB` | `MemTotal: 8126464 kB` |
+| `/proc/version` | `5.10.101-android12-9-...` | `6.12.58-android16` |
+| `boot_id` | `44969316-75dc-...` | `8f3c7d22-6a18-4fe8-9a5b-b5d21d8c4e71` |
+| `cpu/online` | `0-7` | `0-7`（8核一致） |
+| `cpufreq` | 动态变化 | 固定值 |
+| `uname -r` | `5.10.101-android12-9-...` | `6.12.58-android16` |
+
+### 3. Android 测试 APP（FPS Test）
+
+包名 `com.github.kirer.testfingerprint`。
+
+```bash
+# 配置模块对测试 APP 生效
+adb shell 'su -c "PATH=/data/adb/modules/KPatch-Next/bin:\$PATH kpatch kpm ctl0 kpm-fingerprint-shield enable=1,uid=10266,profile=stealth_apple,log=0,mmap_audit=0,uname_lite=1"'
+
+# 重启测试 APP
+adb shell am force-stop com.github.kirer.testfingerprint
+adb shell am start -W -n com.github.kirer.testfingerprint/.MainActivity
+```
+
+APP 界面关键字段：
+
+- **os.version (sysprop)** → 系统属性缓存值，`System.getProperty("os.version")` 读取，VM 初始化时缓存的，hook 截不到
+- **uname -r (direct)** → 通过 `Runtime.exec("uname -r")` 直接调 uname syscall，hook 生效
+
+### 4. 日志查看
+
+```bash
+adb shell 'su -c "PATH=/data/adb/modules/KPatch-Next/bin:\$PATH kpatch kpm ctl0 kpm-fingerprint-shield log=1"'
+adb shell 'su -c "/data/local/tmp/fps_test2 <TARGET_UID>"'
+adb shell 'su -c "dmesg | grep \\[fps\\]"'
+```
+
+预期日志：
+
+```
+[seq=1 stage=spoof ... op=uname size=390]
+[spoof ... path=/proc/sys/kernel/random/boot_id]
+```
+
+### 5. 切换回原目标 APP
+
+```bash
+adb shell 'su -c "PATH=/data/adb/modules/KPatch-Next/bin:\$PATH kpatch kpm ctl0 kpm-fingerprint-shield enable=1,uid=<ORIGINAL_UID>,profile=stealth_apple,log=0,mmap_audit=0,uname_lite=1"'
+```
+
+### 6. 一键综合测试
+
+```bash
+adb shell 'su -c "PATH=/data/adb/modules/KPatch-Next/bin:\$PATH kpatch kpm ctl0 kpm-fingerprint-shield clear,uid=<TARGET_UID>,profile=stealth_apple,enable=1,log=0,mmap_audit=0,uname_lite=1 && /data/local/tmp/fps_test2 <TARGET_UID>"'
+```
+
+### 当前已知限制
+
+| 问题 | 原因 | 状态 |
+|---|---|---|
+| `compat_copy_to_user` 在 read after hook 中导致 NPE | MIUI MTK 内核兼容性 | 跳过写回，仅日志确认识别 |
+| `/proc/version` 等文件 Android 12+ 不可直接读 | SELinux 限制 | 用 C 测试程序（`setuid`）绕过 |
+| `Build.getSerial()` 崩溃 | 需 `READ_PHONE_STATE` 权限 | 已 try-catch |
+| 锁未关抢占导致多线程死锁 | `preempt_disable` 不可用 | 已改为无锁读取 |
+| 测试 APP os.version 显示真实值 | `System.getProperty` 在 VM 初始化时缓存的 | 用 `Runtime.exec("uname -r")` 替代 |
+
 ## 相关文件
 
 - [module.c](/Users/kirer/projects/kpm/kpm-spore/modules/fingerprint_shield/module.c)
